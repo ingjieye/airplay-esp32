@@ -68,9 +68,12 @@ static void update_gain(void)
 }
 
 #if CONFIG_LIVELAB_SIM
-// ---------- Simulator: stream goes to the host over TCP (the host is 10.0.2.2 in QEMU user networking), paced in real time ----------
-// Optical S/PDIF stream goes to port 9000, analog output (raw 32-bit stereo I2S) to 9001
+// ---------- Simulator: stream goes to the host over TCP, paced in real time ----------
+// Optical S/PDIF stream goes to port 9000, analog output (raw 32-bit stereo I2S) to 9001. The sink address is a fixed
+// virtual one (10.0.2.100, not the general host alias 10.0.2.2): qemu_run.sh guestfwd maps it to the host port of this
+// QEMU instance, so several instances can run in parallel (sim/test_sim.py --shard).
 #include "lwip/sockets.h"
+#define SIM_SINK_ADDR "10.0.2.100"
 static int s_sink = -1;
 static int64_t s_next_us, s_last_try_us;
 
@@ -94,10 +97,10 @@ static void hw_write(const void *buf, size_t len)
         s_last_try_us = now;
         int fd = socket(AF_INET, SOCK_STREAM, 0);
         struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port),
-                                .sin_addr.s_addr = inet_addr("10.0.2.2")};
+                                .sin_addr.s_addr = inet_addr(SIM_SINK_ADDR)};
         if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
             s_sink = fd;
-            ESP_LOGI(TAG, "Connected to host audio sink 10.0.2.2:%d", port);
+            ESP_LOGI(TAG, "Connected to host audio sink " SIM_SINK_ADDR ":%d", port);
         } else {
             close(fd);
         }

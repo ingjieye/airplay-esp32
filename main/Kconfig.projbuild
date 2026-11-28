@@ -3,7 +3,7 @@ menu "LiveLab"
         bool "QEMU simulator build (OpenCores virtual NIC, audio sent to the host over TCP)"
         default n
     config LIVELAB_SIM_SINK_PORT
-        int "Simulator audio sink port (host 10.0.2.2)"
+        int "Simulator audio sink port (virtual host 10.0.2.100, see sim/qemu_run.sh)"
         default 9000
         depends on LIVELAB_SIM
     config LIVELAB_BOOT_TEST
