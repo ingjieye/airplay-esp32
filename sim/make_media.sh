@@ -34,3 +34,16 @@ ffmpeg -v error -y -i t48_24.flac -map 0:a -c:a pcm_s24le t48_24.wav
 # M4A (AAC): some NetEase tracks only exist in this format. One with moov at the front (faststart), one with moov at the end of the file
 ffmpeg -v error -y -i t44_30s.flac -c:a aac -b:a 256k -movflags +faststart t44_fast.m4a
 ffmpeg -v error -y -i t44_30s.flac -c:a aac -b:a 256k t44_tail.m4a
+
+# Short variants (suffix s): everything except basic plays these, so scenarios do not cost the full track length.
+# basic keeps the 20 s t44_16.flac: at 2.3 MB it is larger than the 1.5 MB firmware buffer, covering buffer-full back-pressure.
+gen t44_16s.flac 44100 16 6
+gen t48_24s.flac 48000 24 5
+gen t96_24s.flac 96000 24 4
+metaflac --import-picture-from="3|image/jpeg|||cover.jpg" t48_24s.flac  # same large cover as t48_24
+ffmpeg -v error -y -i t44_16s.flac -c:a libmp3lame -b:a 320k -id3v2_version 3 t44s.mp3
+ffmpeg -v error -y -i t44_16s.flac -c:a pcm_s16le t44_16s.wav
+ffmpeg -v error -y -i t48_24s.flac -map 0:a -c:a pcm_s24le t48_24s.wav
+# ~10 s M4A pair (faststart / moov at the end), cut from the 30 s source
+ffmpeg -v error -y -i t44_30s.flac -t 10 -c:a aac -b:a 256k -movflags +faststart t44_10s_fast.m4a
+ffmpeg -v error -y -i t44_30s.flac -t 10 -c:a aac -b:a 256k t44_10s_tail.m4a

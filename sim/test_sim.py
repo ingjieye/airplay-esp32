@@ -3,9 +3,15 @@
 
 Usage:
   python3 sim/test_sim.py            # run all scenarios
+  python3 sim/test_sim.py --fast     # run the fast DLNA and audio transition checks
   python3 sim/test_sim.py basic seek # run only the given scenarios
+  python3 sim/test_sim.py transition # repeated same-rate natural-EOF benchmark
+  # With the previous firmware built: LIVELAB_TRANSITION_BASELINE=1 python3 sim/test_sim.py transition
 Prerequisites: build_sim built (see "Build, flash, test" in README.md), sim/media generated (sim/make_media.sh).
 """
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 import http.server
 import os
 import re
@@ -28,6 +34,23 @@ BOARD = "http://127.0.0.1:18080"   # web page (board port 80)
 DLNA = "http://127.0.0.1:19152"    # separate DLNA HTTP server (board port 49152)
 MEDIA_PORT, SINK_PORT, EVENT_PORT = 8000, 9000, 8001  # the analog-output sink is on SINK_PORT + 1
 GUEST_HOST = "10.0.2.2"  # the host's address as seen by the simulated board in QEMU user networking
+SHARD = 0  # shard index (set by --shard): ports and flash/serial files are offset by 100 per shard, so several QEMU instances can run in parallel
+
+
+def host_port(url):
+    """Host port of a BOARD/DLNA-style URL"""
+    return int(url.rsplit(":", 1)[1])
+
+
+def apply_shard(shard):
+    """Offset every host-side port and the serial log file for this shard (qemu_run.sh gets SIM_PORT_OFFSET)"""
+    global SHARD, BOARD, DLNA, MEDIA_PORT, SINK_PORT, EVENT_PORT, SERIAL_LOG
+    SHARD = shard
+    off = shard * 100
+    BOARD, DLNA = f"http://127.0.0.1:{18080 + off}", f"http://127.0.0.1:{19152 + off}"
+    MEDIA_PORT, SINK_PORT, EVENT_PORT = 8000 + off, 9000 + off, 8001 + off
+    SERIAL_LOG = os.path.join(ROOT, "build_sim", "qemu_serial.log" if not off else f"qemu_serial{off}.log")
+
 
 # ---------------------------------------------------------------- Audio source server (supports Range)
 NET_DELAY_S, NET_RATE = 0.08, 2 * 1024 * 1024  # simulate CDN + WiFi: 80 ms time to first byte, 2 MB/s
@@ -91,25 +114,44 @@ class ThreadingServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 # ---------------------------------------------------------------- UPnP event receiver (plays NetEase receiving NOTIFY)
 class EventHandler(http.server.BaseHTTPRequestHandler):
     events = []  # (time, SID, SEQ, service path, body)
+    received = threading.Condition()
 
     def log_message(self, *a):
         pass
 
     def do_NOTIFY(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf8", "replace")
-        EventHandler.events.append((time.time(), self.headers.get("SID"), int(self.headers.get("SEQ", -1)), self.path, body))
         self.send_response(200)
         self.end_headers()
+        with self.received:
+            self.events.append((time.time(), self.headers.get("SID"), int(self.headers.get("SEQ", -1)), self.path, body))
+            self.received.notify_all()
 
 
-def event_state(path="/avt"):
+def transport_state(body):
+    match = re.search(r"TransportState val=&quot;(\w+)&quot;", body) or re.search(r'TransportState val="(\w+)"', body)
+    return match[1] if match else None
+
+
+def event_state(path="/avt", *, sid=None):
     """Get TransportState from the last AVTransport event received (LastChange holds escaped XML)"""
-    for _, _, _, p, body in reversed(EventHandler.events):
-        if p == path:
-            m = re.search(r"TransportState val=&quot;(\w+)&quot;", body) or re.search(r'TransportState val="(\w+)"', body)
-            if m:
-                return m.group(1)
+    for _, event_sid, _, p, body in reversed(EventHandler.events):
+        if p == path and (sid is None or sid == event_sid):
+            state = transport_state(body)
+            if state:
+                return state
     return None
+
+
+def wait_event(sid, since=0, *, state=None, seq=None, contains=None, timeout=5):
+    """Return the matching NOTIFY, including one already recorded after the action cursor."""
+    def find():
+        return next((e for e in EventHandler.events[since:]
+                     if e[1] == sid and (state is None or transport_state(e[4]) == state)
+                     and (seq is None or e[2] == seq) and (contains is None or contains in e[4])), None)
+
+    with EventHandler.received:
+        return EventHandler.received.wait_for(find, timeout)
 
 
 def subscribe(svc, path):
@@ -125,7 +167,7 @@ class Sink:
 
     def __init__(self, port=SINK_PORT):
         self.buf = bytearray()
-        self.lock = threading.Lock()
+        self.changed = threading.Condition()
         self.connected = threading.Event()
         s = socket.socket()
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -141,17 +183,22 @@ class Sink:
                 d = c.recv(65536)
                 if not d:
                     break
-                with self.lock:
+                with self.changed:
                     self.buf += d
+                    self.changed.notify_all()
 
     def mark(self):
-        with self.lock:
+        with self.changed:
             return len(self.buf) // 16 * 16  # align to S/PDIF frames (4 32-bit words)
 
     def since(self, mark):
-        with self.lock:
+        with self.changed:
             n = (len(self.buf) - mark) // 16 * 16
             return bytes(self.buf[mark:mark + n])
+
+    def wait_for_bytes(self, end, timeout):
+        with self.changed:
+            return self.changed.wait_for(lambda: len(self.buf) >= end, timeout)
 
 
 def decode_spdif(raw):
@@ -164,27 +211,27 @@ def decode_spdif(raw):
     pre = np.packbits(bits[:, :8], axis=1)[:, 0]
     errors += int(np.sum(~np.isin(pre, [0xE8, 0xE2, 0xE4])))
     cells = bits[:, 8:].reshape(-1, 28, 2)
-    data = (cells[:, :, 0] != cells[:, :, 1]).astype(np.int64)  # data bits of the 28 slots
+    data = cells[:, :, 0] != cells[:, :, 1]  # data bits of the 28 slots
     # Every slot must toggle at its start
-    prev = np.concatenate([bits[:, 7:8], cells[:, :-1, 1]], axis=1)
-    errors += int(np.sum(cells[:, :, 0] == prev))
-    errors += int(np.sum(data.sum(axis=1) % 2))  # even parity
-    weights = (1 << np.arange(24)).astype(np.int64)
-    v = (data[:, :24] * weights).sum(axis=1)
-    v = np.where(v >= 1 << 23, v - (1 << 24), v).astype(np.int32)
+    errors += np.count_nonzero(cells[:, 0, 0] == bits[:, 7])
+    errors += np.count_nonzero(cells[:, 1:, 0] == cells[:, :-1, 1])
+    errors += np.count_nonzero(data.sum(axis=1, dtype=np.uint8) & 1)  # even parity
+    packed = np.packbits(data[:, :24], axis=1, bitorder="little").astype(np.int32)
+    v = packed[:, 0] | (packed[:, 1] << 8) | (packed[:, 2] << 16)
+    v = (v ^ (1 << 23)) - (1 << 23)
     n = len(v) // 2
     samples = v[:2 * n].reshape(n, 2)
     # Channel status: C bits of 192 frames starting at each B preamble (left channel)
     left_pre = pre[0:2 * n:2]
     cbits = data[0:2 * n:2, 26]
-    blocks = []
-    for s in np.nonzero(left_pre == 0xE8)[0]:
-        if s + 192 <= n:
-            blocks.append(bytes(np.packbits(cbits[s:s + 192].reshape(24, 8)[:, ::-1], axis=1)[:, 0]))
-    decode_spdif.block_starts = [int(s) for s in np.nonzero(left_pre == 0xE8)[0] if s + 192 <= n]
+    starts = np.flatnonzero(left_pre[:max(0, n - 191)] == 0xE8)
+    blocks = np.packbits(cbits[starts[:, None] + np.arange(192)], axis=1, bitorder="little")
+    blocks = [bytes(block) for block in blocks]
+    decode_spdif.block_starts = starts.tolist()
     return samples, blocks, errors
 
 
+@lru_cache(maxsize=8)
 def reference_pcm(name):
     """Decode reference PCM with ffmpeg and convert to the same 24-bit representation as the firmware"""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", os.path.join(MEDIA, name), "-f", "s32le", "-ac", "2", "-"],
@@ -202,16 +249,19 @@ SVC = {"AVTransport": "urn:schemas-upnp-org:service:AVTransport:1",
        "ConnectionManager": "urn:schemas-upnp-org:service:ConnectionManager:1"}
 
 
-def soap(svc, action, **args):
+def soap(svc, action, *, service_type=None, **args):
+    service_type = service_type or SVC[svc]
     body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
     xml = (f'<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
            f's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
-           f'<u:{action} xmlns:u="{SVC[svc]}">{body}</u:{action}></s:Body></s:Envelope>')
+           f'<u:{action} xmlns:u="{service_type}">{body}</u:{action}></s:Body></s:Envelope>')
     req = urllib.request.Request(f"{DLNA}/{svc}/control", data=xml.encode(), method="POST", headers={
-        "Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{SVC[svc]}#{action}"'})
+        "Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{service_type}#{action}"'})
     t = time.time()
     with urllib.request.urlopen(req, timeout=10) as r:
         text = r.read().decode()
+    if f'xmlns:u="{service_type}"' not in text:
+        raise Fail(f"{action} response namespace does not match {service_type}")
     Stats.soap_lat.append(time.time() - t)
     return dict(re.findall(r"<(\w+)>([^<]*)</\1>", text))
 
@@ -315,6 +365,13 @@ def verify_audio(sink, mark, name, bits, rate, offset_s=None, lead_s=0):
 # ---------------------------------------------------------------- Scenarios
 def sc_basic(sink):
     """44.1k/16bit full playback: start, progress, automatic STOPPED at the end, bit-perfect"""
+    with urllib.request.urlopen(f"{DLNA}/description.xml", timeout=10) as response:
+        description = response.read().decode()
+        check("UPnP/1.1" in response.headers["SERVER"] and "<minor>1</minor>" in description
+              and f"<serviceType>{SVC['AVTransport']}</serviceType>" in description,
+              "device description advertises UPnP 1.1 and AVTransport:1")
+    code, sid, _ = subscribe("AVTransport", "/basic-eof")
+    check(code == 200 and sid, "subscribed to AVTransport for end of track")
     mark = sink.mark()
     t0 = time.time()
     netease_push("t44_16.flac", "Basic test")
@@ -324,19 +381,41 @@ def sc_basic(sink):
     check(abs(st["duration"] - 20) < 0.5, f"duration 20 s ({st['duration']})")
     check(st["title"] == "Basic test" and st["artist"] == "Test Artist", "web page shows metadata")
     check(0 <= st["startMs"] < 3000, f"start-up latency {st['startMs']} ms (slow in the simulator, for reference only)")
+    check(event_state("/basic-eof") == "PLAYING", "sent PLAYING event before natural end")
     state, st = poll(40, until=lambda s, w: s == "STOPPED")
     check(state == "STOPPED", f"automatically STOPPED after finishing (took {time.time() - t0:.1f} s)")
     check(st["underruns"] == 0, f"underruns {st['underruns']}")
     verify_audio(sink, mark, "t44_16.flac", 16, 44100)
 
+    check(event_state("/basic-eof") == "STOPPED", "sent STOPPED event after natural end")
+    with open(SERIAL_LOG, errors="replace") as log:
+        check(re.search(rf"AVTransport NOTIFY STOPPED .*SID {sid}, SEQ [1-9]\d*\): 200", log.read()),
+              "logged successful delivery of the STOPPED notification")
+    requests = len(MediaHandler.requests)
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+    state, st = poll(2)
+    check(state == "STOPPED" and st["title"] == "Basic test", "early Play keeps the finished track stopped")
+    check(len(MediaHandler.requests) == requests, "early Play does not fetch the finished URI")
+
+    netease_push("t44_16.flac", "Same URI submitted again")
+    state, st = poll(6, until=lambda s, w: w["startMs"] >= 0)
+    check(state == "PLAYING" and st["startMs"] >= 0, "explicitly submitting the same URI allows replay")
+    req = urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE", headers={"SID": sid})
+    with urllib.request.urlopen(req, timeout=10):
+        pass
+
 
 def sc_wav(sink):
     """WAV (some NetEase tracks are WAV, labelled audio/mpeg by the server): detected by file content, 16bit/24bit bit-perfect"""
-    for name, rate, bits in (("t44_16.wav", 44100, 16), ("t48_24.wav", 48000, 24)):
+    for name, rate, bits in (("t44_16s.wav", 44100, 16), ("t48_24s.wav", 48000, 24)):
         print(f"  — {name}")
         mark = sink.mark()
         netease_push(name)
         state, st = poll(40, until=lambda s, w: s == "STOPPED" and w["codec"])
+        check(state == "STOPPED" and not st["error"],
+              f"WAV reached EOF (state {state}, position {st['position']:.1f}/{st['duration']:.1f} s, "
+              f"error {st['error'] or 'none'})")
         check(st["codec"] == "WAV" and st["lossless"], f"detected as lossless WAV ({st['codec']}, {st['error'] or 'no error'})")
         check(st["rate"] == rate and st["bits"] == bits, f"{rate}/{bits} ({st['rate']}/{st['bits']})")
         verify_audio(sink, mark, name, bits, rate)
@@ -344,7 +423,7 @@ def sc_wav(sink):
 
 def sc_hires(sink):
     """48k/24bit (with 896KB cover art) and 96k/24bit: sample-rate switching, 24bit bit-perfect"""
-    for name, rate in (("t48_24.flac", 48000), ("t96_24.flac", 96000)):
+    for name, rate in (("t48_24s.flac", 48000), ("t96_24s.flac", 96000)):
         print(f"  — {name}")
         mark = sink.mark()
         netease_push(name)
@@ -355,7 +434,7 @@ def sc_hires(sink):
 
 
 def sc_seek(sink):
-    """Pause / resume / seek: progress freezes, resumes, data correct after the jump"""
+    """Pause / resume / seek: progress freezes, resumes, data correct after the jump (the seek target leaves ~5 s to the end)"""
     mark = sink.mark()
     netease_push("t44_30s.flac", "Seek test")
     poll(8, until=lambda s, w: w["position"] > 3)
@@ -372,8 +451,8 @@ def sc_seek(sink):
     pos = os.path.getsize(SERIAL_LOG)
     smark = sink.mark()
     t = time.time()
-    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:20")
-    poll(5, until=lambda s, w: w["position"] >= 20)
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:25")
+    poll(5, until=lambda s, w: w["position"] >= 25)
     print(f"  · seek command to position jump {time.time() - t:.2f} s")
     time.sleep(1)
     for l in open(SERIAL_LOG, "rb").read()[pos:].decode("utf8", "replace").splitlines():
@@ -384,12 +463,12 @@ def sc_seek(sink):
     tail = (z[0] if len(z) else len(seg)) / 44100
     check(tail < 0.05, f"old audio left over after seek {tail * 1000:.0f} ms (must be < 50 ms, should mute immediately)")
     st = status()
-    check(20 <= st["position"] < 24, f"position after seeking to 20 s: {st['position']:.1f}")
+    check(25 <= st["position"] < 29, f"position after seeking to 25 s: {st['position']:.1f}")
     pi = soap("AVTransport", "GetPositionInfo", InstanceID=0)
     check(pi["RelTime"].startswith("0:00:2"), f"position seen by NetEase {pi['RelTime']}")
     state, st = poll(30, until=lambda s, w: s == "STOPPED")
     check(state == "STOPPED", "automatically STOPPED at the end after seeking")
-    verify_audio(sink, mark, "t44_30s.flac", 16, 44100, offset_s=20)
+    verify_audio(sink, mark, "t44_30s.flac", 16, 44100, offset_s=25)
 
 
 def sc_switch(sink):
@@ -398,24 +477,26 @@ def sc_switch(sink):
     poll(8, until=lambda s, w: w["position"] > 2)
     mark = sink.mark()
     t = time.time()
-    netease_push("t48_24.flac", "Second track")
+    netease_push("t48_24s.flac", "Second track")
     check(time.time() - t < 3, f"track-change commands all returned within {time.time() - t:.2f} s")
     state, st = poll(40, until=lambda s, w: s == "STOPPED")
     check(st["title"] == "Second track" and st["rate"] == 48000, "switched to the second track at 48k")
-    verify_audio(sink, mark, "t48_24.flac", 24, 48000, lead_s=0.2)
+    verify_audio(sink, mark, "t48_24s.flac", 24, 48000, lead_s=0.2)
 
 
 def sc_mp3(sink):
-    """MP3: plays, duration estimate, marked as lossy"""
-    mark = sink.mark()
-    netease_push("t44.mp3", "MP3 test")
+    """MP3: plays, duration estimate, marked as lossy (the estimate is checked on the 20 s file, full playback on the short one)"""
+    netease_push("t44.mp3", "MP3 duration")
     state, st = poll(10, until=lambda s, w: w["position"] > 6)
     check(st["codec"] == "MP3" and not st["lossless"], f"detected as lossy MP3 ({st['codec']})")
     check(abs(st["duration"] - 20) < 2, f"estimated duration {st['duration']:.1f} s (actual 20)")
+    soap("AVTransport", "Stop", InstanceID=0)
+    mark = sink.mark()
+    netease_push("t44s.mp3", "MP3 test")
     state, st = poll(30, until=lambda s, w: s == "STOPPED")
     samples, _, errs = decode_spdif(sink.since(mark))
     got = strip_silence(samples)
-    check(errs == 0 and abs(len(got) / 44100 - 20) < 0.2, f"output {len(got) / 44100:.2f} s of audio, bitstream error-free")
+    check(errs == 0 and abs(len(got) / 44100 - 6) < 0.2, f"output {len(got) / 44100:.2f} s of audio, bitstream error-free")
 
 
 def sc_errors(sink):
@@ -436,15 +517,15 @@ def sc_errors(sink):
     ti = soap("AVTransport", "GetTransportInfo", InstanceID=0)
     check(ti.get("CurrentTransportStatus") == "ERROR_OCCURRED", f"GetTransportInfo also reports the error ({ti.get('CurrentTransportStatus')})")
     urllib.request.urlopen(urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE", headers={"SID": sid}), timeout=10)
-    print("  — disconnect at 500KB of download")
-    MediaHandler.drop_once["t44_16.flac"] = 500_000
+    print("  — disconnect at 200KB of download")
+    MediaHandler.drop_once["t44_16s.flac"] = 200_000
     MediaHandler.requests.clear()
     mark = sink.mark()
-    netease_push("t44_16.flac", "Disconnect test")
+    netease_push("t44_16s.flac", "Disconnect test")
     state, st = poll(45, until=lambda s, w: s == "STOPPED")
-    ranges = [r for p, r in MediaHandler.requests if p == "t44_16.flac"]
+    ranges = [r for p, r in MediaHandler.requests if p == "t44_16s.flac"]
     check(len(ranges) >= 2, f"automatically reconnected after disconnect (Range requests: {ranges})")
-    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
 
 
 def sc_events(sink):
@@ -454,37 +535,36 @@ def sc_events(sink):
     check(code == 200 and sid and sid.startswith("uuid:"), f"subscribed to AVTransport (SID {sid}, {timeout})")
     code2, sid2, _ = subscribe("RenderingControl", "/rc")
     check(code2 == 200 and sid2, "subscribed to RenderingControl")
-    time.sleep(2)
-    check(any(e[1] == sid and e[2] == 0 for e in EventHandler.events), "received AVTransport initial event (SEQ=0)")
-    check(any(e[1] == sid2 for e in EventHandler.events), "received RenderingControl initial event")
+    check(wait_event(sid, seq=0), "received AVTransport initial event (SEQ=0)")
+    check(wait_event(sid2), "received RenderingControl initial event")
 
     def toggle():
         # NetEase's play/pause button: looks at the device state it recorded (from events); sends Pause while playing, otherwise Play
-        st = event_state()
+        st = event_state(sid=sid)
         act = "Pause" if st == "PLAYING" else "Play"
         soap("AVTransport", act, InstanceID=0, **({"Speed": 1} if act == "Play" else {}))
         return st, act
 
+    cursor = len(EventHandler.events)
     netease_push("t44_30s.flac", "Event test")
     poll(8, until=lambda s, w: w["position"] > 2)
-    time.sleep(1)
-    check(event_state() == "PLAYING", f"event reports PLAYING ({event_state()})")
+    check(wait_event(sid, cursor, state="PLAYING"), "event reports PLAYING")
+    cursor = len(EventHandler.events)
     st, act = toggle()
     check(act == "Pause", f"button: device state {st} → sends {act}")
-    time.sleep(1.5)
-    check(event_state() == "PAUSED_PLAYBACK", f"event reports PAUSED_PLAYBACK ({event_state()})")
+    check(wait_event(sid, cursor, state="PAUSED_PLAYBACK"), "event reports PAUSED_PLAYBACK")
     p1 = status()["position"]
-    time.sleep(2)
+    cursor = len(EventHandler.events)
     st, act = toggle()
     check(act == "Play", f"button again: device state {st} → sends {act}")
-    time.sleep(2)
-    w = status()
+    check(wait_event(sid, cursor, state="PLAYING"), "resume event reports PLAYING")
+    _, w = poll(5, until=lambda s, w: w["position"] > p1 + 1)
     check(w["state"] == "PLAYING" and w["position"] > p1 + 1, f"resumed, position {p1:.1f} → {w['position']:.1f}")
     seqs = [e[2] for e in EventHandler.events if e[1] == sid]
     check(seqs == list(range(len(seqs))), f"event SEQ increments contiguously ({seqs})")
+    cursor = len(EventHandler.events)
     soap("RenderingControl", "SetVolume", InstanceID=0, Channel="Master", DesiredVolume=37)
-    time.sleep(1.5)
-    check(any(e[1] == sid2 and "37" in e[4] for e in EventHandler.events), "volume change pushed a RenderingControl event")
+    check(wait_event(sid2, cursor, contains="37"), "volume change pushed a RenderingControl event")
     req = urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE", headers={"SID": sid})
     with urllib.request.urlopen(req, timeout=10) as r:
         check(r.status == 200, "unsubscribed")
@@ -494,7 +574,7 @@ def sc_sockets(sink):
     """Connections: hold 12 idle TCP connections first (phone, web page and PC may all keep connections alive), then control commands must still respond"""
     held = []
     for i in range(12):
-        c = socket.create_connection(("127.0.0.1", 18080 if i % 2 else 19152), timeout=5)  # 6 each on the web page and DLNA
+        c = socket.create_connection(("127.0.0.1", host_port(BOARD) if i % 2 else host_port(DLNA)), timeout=5)  # 6 each on the web page and DLNA
         c.sendall(b"GET /api/ll/status HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
         held.append(c)
     time.sleep(2)
@@ -516,13 +596,13 @@ def sc_sockets(sink):
 
 
 def sc_mislabel(sink):
-    """Server mislabels the type (NetEase's old storage labels FLAC as audio/mpeg, as measured): detect by file content; unrecognisable data must fail quickly"""
-    mark = sink.mark()
-    netease_push("t44_16.flac?ctype=audio%2Fmpeg", "Wrong type")
+    """Server mislabels the type (NetEase's old storage labels FLAC as audio/mpeg, as measured): detect by file content and stop once detected (bit-perfect playback is covered by basic); unrecognisable data must fail quickly"""
+    netease_push("t44_16s.flac?ctype=audio%2Fmpeg", "Wrong type")
     state, st = poll(15, until=lambda s, w: w["codec"] != "" or w["error"] != "")
     check(st["codec"] == "FLAC", f"FLAC with Content-Type audio/mpeg detected as {st['codec'] or '(unrecognised)'}{(', error: ' + st['error']) if st['error'] else ''}")
-    state, st = poll(40, until=lambda s, w: s == "STOPPED")
-    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+    soap("AVTransport", "Stop", InstanceID=0)
+    state, st = poll(10, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "stopped once detected, without playing to the end")
     t = time.time()
     netease_push("garbage.bin?ctype=audio%2Fmpeg", "Garbage")
     state, st = poll(20, until=lambda s, w: w["error"] != "")
@@ -558,6 +638,64 @@ def sc_startup(sink):
     check(lead >= 0.25, f"after switching to 48kHz, {lead * 1000:.0f} ms of silence before audio (must be >= 250 ms, for the speaker to relock)")
 
 
+def sc_transition(sink):
+    """Repeated natural EOF at 48kHz: compare Play-to-audio and decoder-ready-to-audio, verify PCM and idle clock continuity"""
+    import json
+    import wave
+    baseline = os.environ.get("LIVELAB_TRANSITION_BASELINE") == "1"
+    # Written into the shared media dir: the name carries the shard (--shard) so parallel instances don't collide
+    name = "transition48" + (f"_{SHARD}" if SHARD else "") + ".wav"
+    rate = 48000
+    # A short deterministic stereo fixture without jointly zero samples.
+    samples = ((np.arange(rate * 4, dtype=np.int64) * 7919) % 16000001 - 8000000).reshape(-1, 2)
+    packed = ((samples.reshape(-1, 1) >> np.array([0, 8, 16])) & 255).astype(np.uint8).tobytes()
+    path = os.path.join(MEDIA, name)
+    with wave.open(path, "wb") as wav:
+        wav.setnchannels(2)
+        wav.setsampwidth(3)
+        wav.setframerate(rate)
+        wav.writeframes(packed)
+    results = []
+    try:
+        for attempt in range(4):
+            mark, logmark = sink.mark(), os.path.getsize(SERIAL_LOG)
+            netease_push(name, f"Transition {attempt}")
+            state, st = poll(8, until=lambda s, w: s == "STOPPED" and w["codec"] == "WAV")
+            check(state == "STOPPED" and not st["error"], "natural EOF reached without error")
+            verify_audio(sink, mark, name, 24, rate)
+            _, log = serial_errors(logmark)
+            phases = re.search(r"buffer to audio (\d+) ms", log)
+            check(phases is not None and st["startMs"] >= 0, "startup phase measurements available")
+            if attempt:
+                results.append({"play_ms": st["startMs"], "buffer_ms": int(phases[1])})
+                check(("I2S restarted" in log) == baseline, "same-rate next track has expected clock restart behavior")
+            idlemark = sink.mark()
+            time.sleep(0.3)
+            idle, blocks, errs = decode_spdif(sink.since(idlemark))
+            check(len(idle) > 0 and not np.any(idle) and errs == 0, "idle outputs continuous valid silence")
+            if not baseline:
+                check(st["source"] == "none" and blocks and all(b[3] == 2 for b in blocks),
+                      "natural EOF releases ownership and holds the 48kHz clock")
+        soap("AVTransport", "Stop", InstanceID=0)
+        check(status()["source"] == "none" or baseline, "explicit Stop has expected ownership")
+        if not baseline:
+            # Acquisition after retained 48kHz idle must restore AirPlay's own 44.1kHz format.
+            mark = sink.mark()
+            sim_cmd("airplay_play")
+            time.sleep(1)
+            check(status()["source"] == "airplay", "AirPlay takes idle output after EOF")
+            audio, blocks, errs = decode_spdif(sink.since(mark))
+            starts = decode_spdif.block_starts
+            sw = next((starts[i] for i, b in enumerate(blocks) if b[3] == 0), None)
+            check(sw is not None and errs == 0, "AirPlay restores its own 44.1kHz clock")
+            nz = np.nonzero(np.any(audio[sw:] != 0, axis=1))[0]
+            check(len(nz) and nz[0] / 44100 >= .25, "real source rate change retains speaker relock silence")
+            sim_cmd("airplay_stop")
+        print("  TRANSITION_METRICS " + json.dumps({"baseline": baseline, "runs": results}))
+    finally:
+        os.remove(path)
+
+
 def set_output(oid):
     req = urllib.request.Request(f"{BOARD}/api/ll/output", data=oid.encode(), method="POST")
     with urllib.request.urlopen(req, timeout=10) as r:
@@ -569,6 +707,22 @@ def decode_i2s(raw):
     return (np.frombuffer(raw[:len(raw) // 8 * 8], dtype="<i4") >> 8).reshape(-1, 2)
 
 
+def wait_for_output_silence(optical):
+    """Wait for new silent output after Stop, including any frames queued in transit."""
+    analog = status()["output"] == "analog"
+    sink = Sink.analog if analog else optical
+    decode = decode_i2s if analog else lambda raw: decode_spdif(raw)[0]
+    block_size = 4096 * (8 if analog else 16)
+    mark = sink.mark()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and sink.wait_for_bytes(mark + block_size, deadline - time.monotonic()):
+        raw = sink.since(mark)
+        if not np.any(decode(raw[-block_size:])):
+            return True
+        mark += len(raw)
+    return False
+
+
 def sc_analog(sink):
     """3.5mm analog output: switching, bit-perfect I2S data, NetEase volume/mute only affect analog, switching back to optical while playing"""
     asink = Sink.analog
@@ -578,10 +732,10 @@ def sc_analog(sink):
         t = time.time()
         check(set_output("analog") == 200 and status()["output"] == "analog", f"switched to analog output ({time.time() - t:.2f} s)")
         mark, smark = asink.mark(), sink.mark()
-        netease_push("t48_24.flac", "Analog output")
+        netease_push("t48_24s.flac", "Analog output")
         state, st = poll(40, until=lambda s, w: s == "STOPPED")
         check(state == "STOPPED" and not st["error"] and st["underruns"] == 0, f"playback finished (error {st['error'] or 'none'}, underruns {st['underruns']})")
-        got, ref = strip_silence(decode_i2s(asink.since(mark))), strip_silence(reference_pcm("t48_24.flac"))
+        got, ref = strip_silence(decode_i2s(asink.since(mark))), strip_silence(reference_pcm("t48_24s.flac"))
         same = len(got) == len(ref) and np.array_equal(got, ref)
         detail = f"received {len(got)} frames, reference {len(ref)} frames"
         if not same and len(got) == len(ref):
@@ -592,9 +746,9 @@ def sc_analog(sink):
 
         soap("RenderingControl", "SetVolume", InstanceID=0, Channel="Master", DesiredVolume=50)
         mark = asink.mark()
-        netease_push("t44_16.flac", "Volume 50")
+        netease_push("t44_16s.flac", "Volume 50")
         poll(40, until=lambda s, w: s == "STOPPED")
-        got, ref = decode_i2s(asink.since(mark)).astype(np.float64), reference_pcm("t44_16.flac").astype(np.float64)
+        got, ref = decode_i2s(asink.since(mark)).astype(np.float64), reference_pcm("t44_16s.flac").astype(np.float64)
         ratio, want = np.sum(got ** 2) / np.sum(ref ** 2), 10 ** (-25 / 10)
         check(abs(ratio / want - 1) < 0.05, f"volume 50 → energy {10 * np.log10(ratio):.1f} dB (expected -25 dB)")
 
@@ -642,7 +796,7 @@ def start_qemu(keep_flash=False):
     """Start QEMU and wait until fully booted; keep_flash reuses the previous flash (keeps NVS)"""
     if os.path.exists(SERIAL_LOG):
         os.remove(SERIAL_LOG)
-    env = dict(os.environ, KEEP_FLASH="1" if keep_flash else "0")
+    env = dict(os.environ, KEEP_FLASH="1" if keep_flash else "0", SIM_PORT_OFFSET=str(SHARD * 100))
     QEMU[:] = [subprocess.Popen([os.path.join(ROOT, "sim", "qemu_run.sh"), SERIAL_LOG], env=env,
                                 stdout=open(SERIAL_LOG + ".qemu", "w"), stderr=subprocess.STDOUT)]  # QEMU's own errors
     for _ in range(60):
@@ -665,6 +819,20 @@ def wait_log(text, count, timeout=90):
         if log_count(text) >= count:
             return True
         time.sleep(1)
+    return False
+
+
+def wait_serial(matches, *, since, timeout=10):
+    """Wait for a condition in serial output produced after an action."""
+    deadline = time.monotonic() + timeout
+    with open(SERIAL_LOG, "rb") as serial:
+        serial.seek(since)
+        log = b""
+        while time.monotonic() < deadline:
+            log += serial.read()
+            if matches(log.decode("utf8", "replace")):
+                return True
+            time.sleep(0.1)
     return False
 
 
@@ -694,7 +862,7 @@ def sc_recovery(sink):
         if expect == "recovery":
             if os.path.exists(SERIAL_LOG):
                 os.remove(SERIAL_LOG)
-            env = dict(os.environ, KEEP_FLASH="1")
+            env = dict(os.environ, KEEP_FLASH="1", SIM_PORT_OFFSET=str(SHARD * 100))
             QEMU[:] = [subprocess.Popen([os.path.join(ROOT, "sim", "qemu_run.sh"), SERIAL_LOG], env=env,
                                         stdout=open(SERIAL_LOG + ".qemu", "w"), stderr=subprocess.STDOUT)]
             return wait_log("Recovery ready", 1, 60)
@@ -721,8 +889,7 @@ def sc_reboot(sink):
     check(code == 200 and sid, f"subscribed to AVTransport ({sid})")
     netease_push("t44_30s.flac", "Reboot test")
     poll(10, until=lambda s, w: w["position"] > 4)
-    time.sleep(1)
-    check(event_state() == "PLAYING", f"event PLAYING before reboot ({event_state()})")
+    check(wait_event(sid, state="PLAYING"), "event PLAYING before reboot")
     seq_before = max(e[2] for e in EventHandler.events if e[1] == sid)
     pos_before = status()["position"]
     try:
@@ -730,26 +897,25 @@ def sc_reboot(sink):
     except Exception:
         pass  # the board may reboot before responding
     QEMU[0].wait(timeout=20)  # -no-reboot: QEMU exits after esp_restart
-    check(event_state() == "PAUSED_PLAYBACK", f"PAUSED_PLAYBACK pushed before reboot ({event_state()})")
+    check(event_state(sid=sid) == "PAUSED_PLAYBACK", f"PAUSED_PLAYBACK pushed before reboot ({event_state(sid=sid)})")
     n0 = len(EventHandler.events)
     sink.connected.clear()
     start_qemu(keep_flash=True)
     check(sink.connected.wait(10), "audio sink reconnected after reboot")
-    time.sleep(3)
+    check(wait_event(sid, n0, state="PAUSED_PLAYBACK"), "original SID received PAUSED_PLAYBACK after reboot")
     new = [e for e in EventHandler.events[n0:] if e[1] == sid]
     check(new, f"no resubscribe needed after reboot, original SID receives events ({len(new)})")
-    check(event_state() == "PAUSED_PLAYBACK", f"event PAUSED_PLAYBACK after reboot ({event_state()})")
     check("t44_30s.flac" in new[-1][4] and "Reboot test" in new[-1][4], "event after reboot carries the original track URL and metadata")
     check(new[0][2] > seq_before, f"SEQ keeps counting up (before reboot {seq_before}, after {new[0][2]})")
     pi = soap("AVTransport", "GetPositionInfo", InstanceID=0)
     check("t44_30s.flac" in pi.get("TrackURI", ""), "GetPositionInfo returns the original track")
     # The controller sees STOPPED; pressing play only sends Play
+    cursor = len(EventHandler.events)
     soap("AVTransport", "Play", InstanceID=0, Speed=1)
     _, w = poll(10, until=lambda s, w: w["state"] == "PLAYING" and w["position"] > pos_before + 0.5)
     check(w["state"] == "PLAYING" and w["position"] >= pos_before - 0.5,
           f"just Play resumes from the same position (before reboot {pos_before:.1f} s, now {w['position']:.1f} s)")
-    time.sleep(1)
-    check(event_state() == "PLAYING", f"event PLAYING ({event_state()})")
+    check(wait_event(sid, cursor, state="PLAYING"), "event PLAYING after resuming")
     req = urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE", headers={"SID": sid})
     with urllib.request.urlopen(req, timeout=10) as r:
         check(r.status == 200, "unsubscribed")
@@ -766,7 +932,10 @@ def lossy_match(got, name, start_s=0.0, rate=44100):
     win = ref[lo: lo + int(4 * rate)]
     if len(win) < len(seg):
         return -99, 0
-    c = np.correlate(win, seg, mode="valid")
+    # The valid lags do not wrap around the padded window. Use the same
+    # correlation and SNR samples as the direct calculation.
+    size = 1 << (len(win) - 1).bit_length()
+    c = np.fft.irfft(np.fft.rfft(win, size) * np.fft.rfft(seg, size).conj(), size)[:len(win) - len(seg) + 1]
     k = int(np.argmax(c))
     m = win[k:k + len(seg)]
     snr = 10 * np.log10(np.sum(m ** 2) / max(np.sum((m - seg) ** 2), 1e-9))
@@ -774,31 +943,34 @@ def lossy_match(got, name, start_s=0.0, rate=44100):
 
 
 def sc_m4a(sink):
-    """M4A (AAC): plays with moov at the front and at the end; duration and format correct; audio matches the reference; seekable"""
-    for name in ("t44_fast.m4a", "t44_tail.m4a"):
-        mark = sink.mark()
-        netease_push(name + "?ctype=audio%2Fmp4", name)
-        state, w = poll(15, until=lambda s_, w: w["codec"] != "" or w["error"] != "")
-        check(w["codec"] == "AAC" and w["rate"] == 44100, f"{name}: detected as AAC 44.1k ({w['codec']} {w['rate']} {w['error']})")
-        check(abs(w["duration"] - 30) < 0.2, f"{name}: duration 30 s ({w['duration']:.2f})")
-        state, w = poll(40, until=lambda s_, w: s_ == "STOPPED")
-        check(state == "STOPPED" and w["underruns"] == 0 and not w["error"], f"{name}: played to the end, {w['underruns']} underruns")
-        samples, _, errs = decode_spdif(sink.since(mark))
-        got = strip_silence(samples)
-        check(errs == 0 and abs(len(got) / 44100 - 30) < 0.2, f"{name}: received {len(got) / 44100:.2f} s of audio, {errs} bitstream errors")
-        snr, at = lossy_match(got, name)
-        check(snr > 30 and abs(at) < 0.1, f"{name}: aligned with reference (offset {at * 1000:.0f} ms), SNR {snr:.0f} dB")
+    """M4A (AAC): duration and format correct, audio matches the reference; the faststart file plays to the end, the moov-at-end file only gets detection + duration, then the seek test"""
+    mark = sink.mark()
+    netease_push("t44_10s_fast.m4a?ctype=audio%2Fmp4", "M4A faststart")
+    state, w = poll(15, until=lambda s_, w: w["codec"] != "" or w["error"] != "")
+    check(w["codec"] == "AAC" and w["rate"] == 44100, f"detected as AAC 44.1k ({w['codec']} {w['rate']} {w['error']})")
+    check(abs(w["duration"] - 10) < 0.2, f"duration 10 s ({w['duration']:.2f})")
+    state, w = poll(40, until=lambda s_, w: s_ == "STOPPED")
+    check(state == "STOPPED" and w["underruns"] == 0 and not w["error"], f"played to the end, {w['underruns']} underruns")
+    samples, _, errs = decode_spdif(sink.since(mark))
+    got = strip_silence(samples)
+    check(errs == 0 and abs(len(got) / 44100 - 10) < 0.2, f"received {len(got) / 44100:.2f} s of audio, {errs} bitstream errors")
+    snr, at = lossy_match(got, "t44_10s_fast.m4a")
+    check(snr > 30 and abs(at) < 0.1, f"aligned with reference (offset {at * 1000:.0f} ms), SNR {snr:.0f} dB")
+
+    netease_push("t44_10s_tail.m4a?ctype=audio%2Fmp4", "M4A moov at the end")
+    state, w = poll(15, until=lambda s_, w: w["codec"] != "" or w["error"] != "")
+    check(w["codec"] == "AAC" and w["rate"] == 44100, f"moov at the end detected as AAC 44.1k ({w['codec']} {w['rate']} {w['error']})")
+    check(abs(w["duration"] - 10) < 0.2, f"duration 10 s with moov at the end ({w['duration']:.2f})")
     print("  — seek (file with moov at the end)")
-    netease_push("t44_tail.m4a?ctype=audio%2Fmp4", "M4A seek")
     poll(10, until=lambda s_, w: w["position"] > 2)
-    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:20")
-    _, w = poll(5, until=lambda s_, w: w["position"] >= 20)
-    check(20 <= w["position"] < 23, f"seeked to 20 s ({w['position']:.1f})")
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:05")  # ~5 s before the end
+    _, w = poll(5, until=lambda s_, w: w["position"] >= 5)
+    check(5 <= w["position"] < 6.5, f"seeked to 5 s ({w['position']:.1f})")
     time.sleep(0.5)
     mark = sink.mark()
     time.sleep(3)
     got = strip_silence(decode_spdif(sink.since(mark))[0])
-    snr, at = lossy_match(got, "t44_tail.m4a", start_s=w["position"] + 0.6)
+    snr, at = lossy_match(got, "t44_10s_tail.m4a", start_s=w["position"] + 0.6)
     check(snr > 30, f"audio matches reference after seek (reference at {at:.2f} s, SNR {snr:.0f} dB)")
     soap("AVTransport", "Stop", InstanceID=0)
 
@@ -811,18 +983,30 @@ def sc_ota(sink):
     netease_push("t44_30s.flac", "OTA test")
     poll(10, until=lambda s_, w: w["position"] > 4)
     log0 = os.path.getsize(SERIAL_LOG)
+    cursor = len(EventHandler.events)
     fw = open(os.path.join(ROOT, "build_sim", "airplay2-receiver.bin"), "rb").read()
     req = urllib.request.Request(f"{BOARD}/api/ota/update", data=fw, method="POST")
-    try:
-        urllib.request.urlopen(req, timeout=20).read()
-    except Exception:
-        pass
-    log = open(SERIAL_LOG, "rb").read()[log0:].decode("utf8", "replace")
-    check("Stopped playback before OTA" in log, "DLNA playback stopped before OTA")
-    check("Receiving firmware into PSRAM" in log and "SHA-256 verified OK" in log, "whole firmware image received into PSRAM and verified (not written as it arrives)")
-    check(any(e[1] == sid and "PAUSED_PLAYBACK" in e[4] for e in EventHandler.events), "PAUSED_PLAYBACK pushed before OTA")
-    QEMU[0].terminate()
-    QEMU[0].wait()
+
+    def upload():
+        try:
+            with urllib.request.urlopen(req, timeout=20) as response:
+                response.read()
+        except OSError:
+            pass  # QEMU stalls during flash writes, then the test closes the connection.
+
+    with ThreadPoolExecutor(max_workers=1) as uploader:
+        uploader.submit(upload)
+        try:
+            check(wait_serial(lambda log: "SHA-256 verified OK" in log, since=log0, timeout=20),
+                  "whole firmware image verified")
+            bad, log = serial_errors(log0)
+            check("Stopped playback before OTA" in log, "DLNA playback stopped before OTA")
+            check("Receiving firmware into PSRAM" in log, "firmware received into PSRAM before flash write")
+            check(wait_event(sid, cursor, state="PAUSED_PLAYBACK"), "PAUSED_PLAYBACK pushed before OTA")
+            check(not bad, "no watchdog/crash before OTA restart" + (": " + bad[0] if bad else ""))
+        finally:
+            QEMU[0].terminate()
+            QEMU[0].wait()
     sink.connected.clear()
     start_qemu()  # rebuild flash; subsequent scenarios start from a clean state
     check(sink.connected.wait(10), "simulator restarted")
@@ -850,24 +1034,23 @@ def sc_offline(sink):
         sid = rr.headers.get("SID")
     netease_push("t44_30s.flac", "Offline test")
     poll(8, until=lambda s_, w: w["position"] > 1)
-    for act in ("Pause", "Play", "Pause", "Play"):  # cause 4+ failed notifications
+    for act, state in (("Pause", "PAUSED_PLAYBACK"), ("Play", "PLAYING")) * 2:
+        log0 = os.path.getsize(SERIAL_LOG)
         soap("AVTransport", act, InstanceID=0, **({"Speed": 1} if act == "Play" else {}))
-        time.sleep(1.5)
+        failed_notify = rf"AVTransport NOTIFY {state} to .* \(SID {re.escape(sid)}, SEQ \d+\): 0\b"
+        check(wait_serial(lambda log: re.search(failed_notify, log), since=log0), f"{state} callback failed while offline")
     srv = ThreadingServer(("127.0.0.1", port), EventHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         n0 = len(EventHandler.events)
         soap("AVTransport", "Pause", InstanceID=0)
-        time.sleep(1.5)
-        got = [e for e in EventHandler.events[n0:] if e[1] == sid]
-        check(got and "PAUSED_PLAYBACK" in got[-1][4], f"subscription kept after repeated push failures, event received after recovery ({len(got)})")
+        check(wait_event(sid, n0, state="PAUSED_PLAYBACK"), "subscription kept after repeated push failures, event received after recovery")
+        n0 = len(EventHandler.events)
         soap("AVTransport", "Stop", InstanceID=0)
-        time.sleep(1.5)
+        check(wait_event(sid, n0, state="STOPPED"), "Stop sent a STOPPED event")
         n1 = len(EventHandler.events)
         soap("AVTransport", "Pause", InstanceID=0)  # controller thinks we're still playing
-        time.sleep(1.5)
-        got = [e for e in EventHandler.events[n1:] if e[1] == sid]
-        check(got and "STOPPED" in got[-1][4], f"Pause while stopped re-pushed STOPPED ({len(got)})")
+        check(wait_event(sid, n1, state="STOPPED"), "Pause while stopped re-pushed STOPPED")
         with urllib.request.urlopen(req, timeout=10) as rr:  # subscribe again from the same callback
             sid2 = rr.headers.get("SID")
         renew = urllib.request.Request(f"{DLNA}/AVTransport/event", method="SUBSCRIBE", headers={"SID": sid, "TIMEOUT": "Second-300"})
@@ -883,9 +1066,11 @@ def sc_offline(sink):
         try:
             rq = urllib.request.Request(f"{DLNA}/AVTransport/event", method="SUBSCRIBE", headers={
                 "CALLBACK": f"<http://{GUEST_HOST}:{port + 1}/rej>", "NT": "upnp:event", "TIMEOUT": "Second-1800"})
+            log0 = os.path.getsize(SERIAL_LOG)
             with urllib.request.urlopen(rq, timeout=10) as rr:
                 sid3 = rr.headers.get("SID")
-            time.sleep(1.5)  # the initial event gets a 412
+            check(wait_serial(lambda log: f"returned 412, no longer recognises {sid3}" in log, since=log0),
+                  "initial event got a 412")
             renew = urllib.request.Request(f"{DLNA}/AVTransport/event", method="SUBSCRIBE", headers={"SID": sid3})
             try:
                 code = urllib.request.urlopen(renew, timeout=10).status
@@ -971,24 +1156,26 @@ def sc_local(sink):
     check(code == 200, "NetEase subscribed to events")
     netease_push("t44_30s.flac", "Local control")
     poll(8, until=lambda s, w: w["position"] > 2)
+    cursor = len(EventHandler.events)
     web_control("pause")
-    time.sleep(1.5)
+    check(wait_event(sid, cursor, state="PAUSED_PLAYBACK"), "NetEase received event PAUSED_PLAYBACK")
     check(status()["state"] == "PAUSED_PLAYBACK", "web pause → board paused")
-    check(event_state() == "PAUSED_PLAYBACK", f"NetEase received event {event_state()}")
-    nxt = "Pause" if event_state() == "PLAYING" else "Play"
+    nxt = "Pause" if event_state(sid=sid) == "PLAYING" else "Play"
     check(nxt == "Play", f"NetEase's button would now send {nxt} (\"resume\" no longer sent as Pause)")
+    cursor = len(EventHandler.events)
     web_control("play")
-    time.sleep(1.5)
-    check(status()["state"] == "PLAYING" and event_state() == "PLAYING", f"web resume → playing, NetEase received {event_state()}")
+    check(wait_event(sid, cursor, state="PLAYING") and status()["state"] == "PLAYING",
+          "web resume → playing, NetEase received PLAYING")
     web_control("seek:15")
-    time.sleep(1.5)
-    p = status()["position"]
+    _, st = poll(5, until=lambda s, w: w["position"] >= 15)
+    p = st["position"]
     check(15 <= p < 18, f"web seek to 15 s → position {p:.1f}")
     pi = soap("AVTransport", "GetPositionInfo", InstanceID=0)
     check(pi["RelTime"].startswith("0:00:1"), f"position seen by NetEase {pi['RelTime']}")
+    cursor = len(EventHandler.events)
     web_control("stop")
-    time.sleep(1.5)
-    check(status()["state"] == "STOPPED" and event_state() == "STOPPED", f"web stop → STOPPED, NetEase received {event_state()}")
+    check(wait_event(sid, cursor, state="STOPPED") and status()["state"] == "STOPPED",
+          "web stop → STOPPED, NetEase received STOPPED")
     web_control("play")
     time.sleep(2.5)
     st = status()
@@ -1001,15 +1188,54 @@ def sc_local(sink):
 
 
 SCENARIOS = {"basic": sc_basic, "hires": sc_hires, "seek": sc_seek, "switch": sc_switch, "mp3": sc_mp3, "errors": sc_errors,
-             "events": sc_events, "sockets": sc_sockets, "mislabel": sc_mislabel, "startup": sc_startup, "local": sc_local,
+             "events": sc_events, "sockets": sc_sockets, "mislabel": sc_mislabel, "startup": sc_startup, "transition": sc_transition, "local": sc_local,
              "analog": sc_analog, "preempt": sc_preempt, "wav": sc_wav, "reboot": sc_reboot, "offline": sc_offline, "ota": sc_ota, "m4a": sc_m4a, "recovery": sc_recovery}
+FAST_SCENARIOS = ("basic", "events", "offline", "transition")
+
+# Measured sequential wall time per scenario in seconds (including cleanup), used to balance the shards statically
+WEIGHTS = {"basic": 25, "hires": 13, "seek": 16, "switch": 9, "mp3": 14, "errors": 10, "events": 4, "sockets": 5,
+           "mislabel": 3, "startup": 8, "transition": 12, "local": 7, "analog": 24, "preempt": 14, "wav": 14,
+           "reboot": 14, "offline": 4, "ota": 12, "m4a": 19, "recovery": 15}
+
+
+def shard_names(shard, n):
+    """This shard's scenario subset: greedy longest-first over WEIGHTS, reported back in SCENARIOS order (scenarios
+    rely on the state earlier ones leave behind, e.g. analog resets the volume set by events)"""
+    loads, shards = [0] * n, [[] for _ in range(n)]
+    for name in sorted(SCENARIOS, key=lambda k: -WEIGHTS[k]):
+        i = loads.index(min(loads))
+        shards[i].append(name)
+        loads[i] += WEIGHTS[name]
+    return [name for name in SCENARIOS if name in shards[shard]]
 
 
 def main():
-    names = sys.argv[1:] or list(SCENARIOS)
+    parser = argparse.ArgumentParser(description="Run the ESP32 LiveLab QEMU regression suite.",
+                                     epilog="Scenarios: " + ", ".join(SCENARIOS))
+    parser.add_argument("--fast", action="store_true", help="run " + ", ".join(FAST_SCENARIOS))
+    parser.add_argument("--shard", metavar="I/N", help="run this shard's statically balanced subset of the scenarios (see sim/run_parallel.sh)")
+    parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help="named scenarios (default: all)")
+    args = parser.parse_args()
+    if args.fast and args.scenarios:
+        parser.error("--fast cannot be combined with named scenarios")
+    if args.shard and (args.fast or args.scenarios):
+        parser.error("--shard cannot be combined with --fast or named scenarios")
+    unknown = set(args.scenarios) - SCENARIOS.keys()
+    if unknown:
+        parser.error("unknown scenarios: " + ", ".join(sorted(unknown)))
+    names = FAST_SCENARIOS if args.fast else args.scenarios or list(SCENARIOS)
+    if args.shard:
+        shard, _, n = args.shard.partition("/")
+        if not (n and shard.isdigit() and n.isdigit() and 0 <= int(shard) < int(n)):
+            parser.error("--shard must be I/N with 0 <= I < N")
+        shard, n = int(shard), int(n)
+        apply_shard(shard)
+        names = shard_names(shard, n)
+        print(f"=== Shard {shard}/{n}: " + ", ".join(names))
+    started = time.monotonic()
     srv = ThreadingServer(("127.0.0.1", MEDIA_PORT), MediaHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    sink = Sink()
+    sink = Sink(SINK_PORT)  # explicit: the __init__ default was bound at import time, before --shard
     Sink.analog = Sink(SINK_PORT + 1)
     esrv = ThreadingServer(("127.0.0.1", EVENT_PORT), EventHandler)
     threading.Thread(target=esrv.serve_forever, daemon=True).start()
@@ -1018,6 +1244,7 @@ def main():
         start_qemu()
         check(sink.connected.wait(10), "audio sink connected")
         for n in names:
+            scenario_started = time.monotonic()
             print(f"\n=== Scenario {n}: {SCENARIOS[n].__doc__}")
             pos = os.path.getsize(SERIAL_LOG)
             try:
@@ -1030,14 +1257,22 @@ def main():
             except Exception as e:
                 results[n] = f"ERROR: {type(e).__name__}: {e}"
                 print("  ✗", results[n])
-            soap("AVTransport", "Stop", InstanceID=0)
-            time.sleep(1)
+            try:
+                soap("AVTransport", "Stop", InstanceID=0)
+                check(wait_for_output_silence(sink), "output drained to silence after Stop")
+            except (Fail, OSError) as e:
+                print(f"  ✗ simulator cleanup failed after {n} ({e})")
+                if results[n] == "PASS":
+                    results[n] = f"FAIL: simulator cleanup ({e})"
+                break
+            print(f"  · {n} elapsed including cleanup: {time.monotonic() - scenario_started:.1f} s")
     finally:
         QEMU[0].terminate()
         QEMU[0].wait()
     print("\n=== Summary")
     for n, r in results.items():
         print(f"  {n:8s} {r}")
+    print(f"  Total elapsed including boot and cleanup: {time.monotonic() - started:.1f} s")
     if Stats.web_lat:
         print(f"  web API latency: max {max(Stats.web_lat) * 1000:.0f} ms, mean {np.mean(Stats.web_lat) * 1000:.0f} ms")
         print(f"  SOAP latency: max {max(Stats.soap_lat) * 1000:.0f} ms, mean {np.mean(Stats.soap_lat) * 1000:.0f} ms")

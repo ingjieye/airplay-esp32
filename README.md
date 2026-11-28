@@ -94,11 +94,18 @@ idf.py -B build_sim -D SDKCONFIG=build_sim/sdkconfig \
   -D SDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.livelab;config/sdkconfig.defaults.sim" build
 sim/make_media.sh
 python3 sim/test_sim.py            # or: python3 sim/test_sim.py m4a reboot
+python3 sim/test_sim.py --fast     # basic playback, notifications, offline controller, same-rate transitions
+sim/run_parallel.sh                # all scenarios in 4 parallel QEMU shards (pass a different N for fewer/more)
 ```
 
 Run the simulator with the system Python, not inside the `export.sh` shell. It needs
-`numpy` and `ffmpeg`. QEMU hangs while writing flash during OTA, so the `ota` scenario
-stops after the image has been received and verified.
+`numpy` and `ffmpeg`. Use `--fast` for iteration and the default full suite before
+releasing. The runner reports elapsed time per scenario and for the full run.
+`run_parallel.sh` starts N QEMU instances at once: scenarios are split into statically
+balanced shards (a shard can also be run alone with `--shard I/N`), each with its own
+port offset, flash image and serial log.
+QEMU hangs while writing flash during OTA, so the `ota` scenario stops after the
+firmware confirms receipt, SHA-256 verification, and the controller's pause notification.
 
 ### Recovery
 
