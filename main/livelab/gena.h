@@ -5,8 +5,8 @@
 
 enum { GENA_AVT, GENA_RC, GENA_CM, GENA_NSVC };
 
-// State snapshot provided by dlna: builds the event content (propertyset XML) for a service, returns a malloc'd string
-typedef char *(*gena_body_fn)(int svc);
+// Builds a malloc'd event body and reports the transport state included in an AVTransport event.
+typedef char *(*gena_body_fn)(int svc, const char **transport_state);
 
 // At startup restore the previous subscriptions from NVS and push the current state right away
 void gena_start(gena_body_fn body_fn);

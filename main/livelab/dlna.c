@@ -1,6 +1,7 @@
 #include "esp_heap_caps.h"
 // DLNA renderer (MediaRenderer): SSDP discovery + UPnP device/service descriptions + SOAP control; playback is handed to player
 #include "dlna.h"
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +23,8 @@
 #include "settings.h"
 
 #define TAG "dlna"
-#define SERVER_STR "ESP32/1.0 UPnP/1.0 ESP32Player/1.0"
+#define SERVER_STR "ESP32/1.0 UPnP/1.1 ESP32Player/1.0"
+#define UPNP_SPEC_VERSION "<specVersion><major>1</major><minor>1</minor></specVersion>"
 
 #define SVC_AVT "urn:schemas-upnp-org:service:AVTransport:1"
 #define SVC_RC  "urn:schemas-upnp-org:service:RenderingControl:1"
@@ -37,6 +39,7 @@ static char g_ip[16];
 static int g_port;
 static char g_name[65];  // device name (same as AirPlay / Bluetooth, editable on the web page)
 static char g_uuid[48];
+static uint32_t g_boot_id, g_config_id;
 static char *g_uri_esc, *g_meta_esc;  // escaped copies to send back to the controller
 static SemaphoreHandle_t g_uri_mx;    // the GENA task reads the two above too; must not read freed ones during a track change
 static int g_volume = 100, g_mute;    // applies to the 3.5mm output; optical uses fixed volume by default (bit-perfect), can be turned off on the web page
@@ -162,7 +165,7 @@ static bool log_once(const char *act)
     return true;
 }
 
-static esp_err_t handle_avt(httpd_req_t *r, const char *act, const char *body)
+static esp_err_t handle_avt(httpd_req_t *r, const char *svc, const char *act, const char *body)
 {
     char x[320], el[16], du[16];
     if (!strcmp(act, "SetAVTransportURI")) {
@@ -177,26 +180,26 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *act, const char *body)
         xSemaphoreGive(g_uri_mx);
         free(uri);
         free(meta);
-        return soap_reply(r, SVC_AVT, act, NULL);
+        return soap_reply(r, svc, act, NULL);
     }
-    if (!strcmp(act, "SetNextAVTransportURI")) return soap_reply(r, SVC_AVT, act, NULL);  // no gapless playback, ignore
-    if (!strcmp(act, "Play")) { player_play(); return soap_reply(r, SVC_AVT, act, NULL); }
+    if (!strcmp(act, "SetNextAVTransportURI")) return soap_reply(r, svc, act, NULL);  // no gapless playback, ignore
+    if (!strcmp(act, "Play")) { player_play(false); return soap_reply(r, svc, act, NULL); }
     if (!strcmp(act, "Pause")) {
         // Pause received while not playing: the controller thinks we're still playing (e.g. it missed an event); re-push the actual state so it corrects itself
         if (strcmp(player_state(), "PLAYING")) gena_resync();
         player_pause();
-        return soap_reply(r, SVC_AVT, act, NULL);
+        return soap_reply(r, svc, act, NULL);
     }
-    if (!strcmp(act, "Stop")) { player_stop(); return soap_reply(r, SVC_AVT, act, NULL); }
+    if (!strcmp(act, "Stop")) { player_stop(); return soap_reply(r, svc, act, NULL); }
     if (!strcmp(act, "Seek")) {
         char *unit = xml_get(body, "Unit"), *t = xml_get(body, "Target");
         if (unit && (!strcmp(unit, "REL_TIME") || !strcmp(unit, "ABS_TIME"))) player_seek(parse_hms(t));
         ESP_LOGI(TAG, "Seek %s %s", unit ? unit : "?", t ? t : "?");
         free(unit);
         free(t);
-        return soap_reply(r, SVC_AVT, act, NULL);
+        return soap_reply(r, svc, act, NULL);
     }
-    if (!strcmp(act, "Next") || !strcmp(act, "Previous")) return soap_reply(r, SVC_AVT, act, NULL);
+    if (!strcmp(act, "Next") || !strcmp(act, "Previous")) return soap_reply(r, svc, act, NULL);
     if (!strcmp(act, "GetTransportInfo")) {
         static const char *last;
         static int polls;
@@ -209,7 +212,7 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *act, const char *body)
                  "<CurrentTransportState>%s</CurrentTransportState>"
                  "<CurrentTransportStatus>%s</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>",
                  player_state(), player_has_error() ? "ERROR_OCCURRED" : "OK");
-        return soap_reply(r, SVC_AVT, act, x);
+        return soap_reply(r, svc, act, x);
     }
     if (!strcmp(act, "GetPositionInfo")) {
         fmt_hms(el, sizeof el, (int)player_position());
@@ -220,31 +223,33 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *act, const char *body)
                  "<TrackURI>%s</TrackURI><RelTime>%s</RelTime><AbsTime>%s</AbsTime>"
                  "<RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>",
                  du, g_meta_esc ? g_meta_esc : "", g_uri_esc ? g_uri_esc : "", el, el);
-        esp_err_t e = soap_reply(r, SVC_AVT, act, o);
+        esp_err_t e = soap_reply(r, svc, act, o);
         free(o);
         return e;
     }
     if (!strcmp(act, "GetMediaInfo")) {
         fmt_hms(du, sizeof du, (int)player_duration());
+        bool has_media = g_uri_esc && *g_uri_esc;
         char *o = NULL;
         asprintf(&o,
                  "<NrTracks>%d</NrTracks><MediaDuration>%s</MediaDuration><CurrentURI>%s</CurrentURI>"
                  "<CurrentURIMetaData>%s</CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>"
-                 "<PlayMedium>NETWORK</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>"
+                 "<PlayMedium>%s</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>"
                  "<WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
-                 g_uri_esc ? 1 : 0, du, g_uri_esc ? g_uri_esc : "", g_meta_esc ? g_meta_esc : "");
-        esp_err_t e = soap_reply(r, SVC_AVT, act, o);
+                 has_media ? 1 : 0, du, g_uri_esc ? g_uri_esc : "", g_meta_esc ? g_meta_esc : "",
+                 has_media ? "NETWORK" : "NONE");
+        esp_err_t e = soap_reply(r, svc, act, o);
         free(o);
         return e;
     }
     if (!strcmp(act, "GetDeviceCapabilities"))
-        return soap_reply(r, SVC_AVT, act,
+        return soap_reply(r, svc, act,
                           "<PlayMedia>NETWORK</PlayMedia><RecMedia>NOT_IMPLEMENTED</RecMedia>"
                           "<RecQualityModes>NOT_IMPLEMENTED</RecQualityModes>");
     if (!strcmp(act, "GetTransportSettings"))
-        return soap_reply(r, SVC_AVT, act, "<PlayMode>NORMAL</PlayMode><RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>");
+        return soap_reply(r, svc, act, "<PlayMode>NORMAL</PlayMode><RecQualityMode>NOT_IMPLEMENTED</RecQualityMode>");
     if (!strcmp(act, "GetCurrentTransportActions"))
-        return soap_reply(r, SVC_AVT, act, "<Actions>Play,Stop,Pause,Seek</Actions>");
+        return soap_reply(r, svc, act, "<Actions>Play,Stop,Pause,Seek</Actions>");
     return soap_fault(r, 401, "Invalid Action");
 }
 
@@ -330,10 +335,18 @@ static esp_err_t control_handler(httpd_req_t *r)
         else inet_ntoa_r(*(struct in_addr *)&peer.sin6_addr.un.u32_addr[3], from, sizeof from);
     }
     const char *svc = r->user_ctx;
+    bool av_transport = !strcmp(svc, SVC_AVT);
+    if (av_transport) {
+        const char *action_header = sa + (sa[0] == '"');
+        if (strncmp(action_header, SVC_AVT "#", sizeof(SVC_AVT "#") - 1)) {
+            ESP_LOGW(TAG, "Unsupported AVTransport SOAPACTION from %s: %s", from, sa);
+            free(body);
+            return soap_fault(r, 401, "Invalid Action");
+        }
+    }
     if (log_once(act)) ESP_LOGI(TAG, "SOAP %s #%s (from %s)", svc + strlen("urn:schemas-upnp-org:service:"), act, from);
-
     esp_err_t e;
-    if (!strcmp(svc, SVC_AVT)) e = handle_avt(r, act, body);
+    if (av_transport) e = handle_avt(r, svc, act, body);
     else if (!strcmp(svc, SVC_RC)) e = handle_rc(r, act, body);
     else e = handle_cm(r, act, body);
     free(body);
@@ -413,8 +426,8 @@ static const scpd_t SCPD_CM = {CM_ACTS, sizeof CM_ACTS / sizeof CM_ACTS[0], CM_V
 static int scpd_build(char *b, size_t n, const scpd_t *s)
 {
     int o = 0;
-    APPEND("<?xml version=\"1.0\" encoding=\"utf-8\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">"
-           "<specVersion><major>1</major><minor>0</minor></specVersion><actionList>");
+    APPEND("<?xml version=\"1.0\" encoding=\"utf-8\"?><scpd xmlns=\"urn:schemas-upnp-org:service-1-0\" configId=\"%" PRIu32 "\">"
+           UPNP_SPEC_VERSION "<actionList>", g_config_id);
     for (int i = 0; i < s->n; i++) {
         APPEND("<action><name>%s</name><argumentList>", s->acts[i].name);
         for (const char *p = s->acts[i].args; *p;) {
@@ -450,6 +463,8 @@ static esp_err_t scpd_handler(httpd_req_t *r)
     int n = scpd_build(b, cap, r->user_ctx);
     if (n >= (int)cap) { free(b); ESP_LOGE(TAG, "SCPD buffer too small"); return httpd_resp_send_500(r); }
     httpd_resp_set_type(r, "text/xml; charset=\"utf-8\"");
+    httpd_resp_set_hdr(r, "SERVER", SERVER_STR);
+    if (r->user_ctx == &SCPD_AVT) ESP_LOGI(TAG, "AVTransport:1 SCPD requested");
     esp_err_t e = httpd_resp_send(r, b, n);
     free(b);
     return e;
@@ -464,8 +479,8 @@ static esp_err_t desc_handler(httpd_req_t *r)
     "<eventSubURL>/" name "/event</eventSubURL></service>"
     int n = asprintf(&x,
                      "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                     "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">"
-                     "<specVersion><major>1</major><minor>0</minor></specVersion><device>"
+                     "<root xmlns=\"urn:schemas-upnp-org:device-1-0\" xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\" configId=\"%" PRIu32 "\">"
+                     UPNP_SPEC_VERSION "<device>"
                      "<deviceType>" DEV_MR "</deviceType><friendlyName>%s</friendlyName>"
                      "<manufacturer>DIY</manufacturer><modelName>ESP32 Player</modelName>"
                      "<modelNumber>1</modelNumber><modelDescription>DLNA audio renderer</modelDescription>"
@@ -474,25 +489,28 @@ static esp_err_t desc_handler(httpd_req_t *r)
                      SVC_XML(SVC_RC, "RenderingControl", "RenderingControl")
                      SVC_XML(SVC_CM, "ConnectionManager", "ConnectionManager")
                      "</serviceList></device></root>",
-                     g_name, g_uuid);
+                     g_config_id, g_name, g_uuid);
     if (n < 0) return httpd_resp_send_500(r);
     struct sockaddr_in6 pa;  // lwip's httpd uses IPv6 sockets, with the IPv4 address mapped at the end
     socklen_t pl = sizeof pa;
     char peer[16] = "?";
     if (getpeername(httpd_req_to_sockfd(r), (struct sockaddr *)&pa, &pl) == 0)
         inet_ntoa_r(((struct in_addr *)&pa.sin6_addr.un.u32_addr[3])[0], peer, sizeof peer);
-    ESP_LOGI(TAG, "%s fetched description.xml", peer);
+    ESP_LOGI(TAG, "%s fetched description.xml (UPnP/1.1, AVTransport:1)", peer);
     httpd_resp_set_type(r, "text/xml; charset=\"utf-8\"");
+    httpd_resp_set_hdr(r, "SERVER", SERVER_STR);
     esp_err_t e = httpd_resp_send(r, x, n);
     free(x);
     return e;
 }
 
 // Event content (for GENA notifications): AVTransport / RenderingControl use LastChange, ConnectionManager lists state variables directly
-static char *event_body(int svc)
+static char *event_body(int svc, const char **transport_state)
 {
     char *inner = NULL, *out = NULL;
     if (svc == GENA_AVT) {
+        const char *state = player_state();
+        *transport_state = state;
         char du[16];
         fmt_hms(du, sizeof du, (int)player_duration());
         // Include the track URL and metadata: lets the controller match what the board is playing (also after a reboot restore);
@@ -507,7 +525,7 @@ static char *event_body(int svc)
                  "<AVTransportURI val=\"%s\"/><AVTransportURIMetaData val=\"%s\"/>"
                  "<CurrentTrackURI val=\"%s\"/><CurrentTrackMetaData val=\"%s\"/>"
                  "<CurrentTransportActions val=\"Play,Stop,Pause,Seek\"/></InstanceID></Event>",
-                 player_state(), player_has_error() ? "ERROR_OCCURRED" : "OK", g_uri_esc ? 1 : 0, g_uri_esc ? 1 : 0,
+                 state, player_has_error() ? "ERROR_OCCURRED" : "OK", g_uri_esc ? 1 : 0, g_uri_esc ? 1 : 0,
                  du, du, u, m, u, m);
         xSemaphoreGive(g_uri_mx);
     } else if (svc == GENA_RC) {
@@ -564,14 +582,16 @@ static void ssdp_send(int s, const struct sockaddr_in *to, const char *st, bool 
         n = snprintf(b, sizeof b,
                      "NOTIFY * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nCACHE-CONTROL: max-age=1800\r\n"
                      "LOCATION: http://%s:%d/description.xml\r\nNT: %s\r\nNTS: ssdp:alive\r\n"
-                     "SERVER: " SERVER_STR "\r\nUSN: %s\r\n\r\n",
-                     g_ip, g_port, st, usn);
+                     "SERVER: " SERVER_STR "\r\nUSN: %s\r\n"
+                     "BOOTID.UPNP.ORG: %" PRIu32 "\r\nCONFIGID.UPNP.ORG: %" PRIu32 "\r\n\r\n",
+                     g_ip, g_port, st, usn, g_boot_id, g_config_id);
     else
         n = snprintf(b, sizeof b,
                      "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nEXT:\r\n"
                      "LOCATION: http://%s:%d/description.xml\r\nSERVER: " SERVER_STR "\r\n"
-                     "ST: %s\r\nUSN: %s\r\n\r\n",
-                     g_ip, g_port, st, usn);
+                     "ST: %s\r\nUSN: %s\r\n"
+                     "BOOTID.UPNP.ORG: %" PRIu32 "\r\nCONFIGID.UPNP.ORG: %" PRIu32 "\r\n\r\n",
+                     g_ip, g_port, st, usn, g_boot_id, g_config_id);
     sendto(s, b, n, 0, (const struct sockaddr *)to, sizeof *to);
 }
 
@@ -680,7 +700,7 @@ static void transport_save(void)
     if (esp_ptr_external_ram(__builtin_frame_address(0))) return;  // tasks with stacks in PSRAM can't write flash
     nvs_handle_t h;
     if (nvs_open("dlna", NVS_READWRITE, &h) != ESP_OK) return;
-    if (g_uri_esc && *g_uri_esc) {
+    if (g_uri_esc && *g_uri_esc && !player_finished()) {
         nvs_set_blob(h, "uri", g_uri_esc, strlen(g_uri_esc) + 1);
         nvs_set_blob(h, "meta", g_meta_esc ? g_meta_esc : "", g_meta_esc ? strlen(g_meta_esc) + 1 : 1);
         nvs_set_u32(h, "pos_ms", (uint32_t)(player_position() * 1000));
@@ -744,6 +764,19 @@ void dlna_start(httpd_handle_t h, const char *ip, int port)
     strlcpy(g_ip, ip, sizeof g_ip);
     g_port = port;
     settings_get_device_name(g_name, sizeof g_name);
+    // Keep the description cache key stable across reboots. Update the seed if the descriptors change.
+    g_config_id = 0xc78f81;
+    for (const unsigned char *p = (const unsigned char *)g_name; *p; p++)
+        g_config_id = (g_config_id ^ *p) * 16777619u;
+    g_config_id &= 0xffffffu;
+    nvs_handle_t boot_nvs;
+    if (nvs_open("dlna", NVS_READWRITE, &boot_nvs) == ESP_OK) {
+        nvs_get_u32(boot_nvs, "boot_id", &g_boot_id);
+        g_boot_id = (g_boot_id % INT32_MAX) + 1;
+        nvs_set_u32(boot_nvs, "boot_id", g_boot_id);
+        nvs_commit(boot_nvs);
+        nvs_close(boot_nvs);
+    }
     uint8_t mac[6];
     esp_read_mac(mac, ESP_MAC_WIFI_STA);
     snprintf(g_uuid, sizeof g_uuid, "uuid:5c3a1d2e-8b7f-4e10-9a6b-%02x%02x%02x%02x%02x%02x",

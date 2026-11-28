@@ -278,6 +278,15 @@ static int send_notify(const sub_t *s, const char *body)
     return code;
 }
 
+static int notify(const sub_t *s, const char *body, const char *transport_state)
+{
+    int code = send_notify(s, body);
+    if (transport_state)
+        ESP_LOGI(TAG, "AVTransport NOTIFY %s to %s:%d (SID %s, SEQ %lu): %d",
+                 transport_state, s->host, s->port, s->sid, (unsigned long)s->seq, code);
+    return code;
+}
+
 static void gena_task(void *arg)
 {
     char *last[GENA_NSVC] = {0};
@@ -285,10 +294,11 @@ static void gena_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(200));  // at most 5 events per second
         int64_t now = esp_timer_get_time();
         bool dropped = false;
+        const char *transport_state[GENA_NSVC] = {0};
         // 1. Services whose state changed: notify all subscribers
         char *cur[GENA_NSVC];
         for (int v = 0; v < GENA_NSVC; v++) {
-            cur[v] = s_body(v);
+            cur[v] = s_body(v, &transport_state[v]);
             bool changed = !last[v] || strcmp(last[v], cur[v]);
             free(last[v]);
             last[v] = cur[v];
@@ -312,7 +322,7 @@ static void gena_task(void *arg)
             if (go) s_subs[i].pending = false;
             xSemaphoreGive(s_mx);
             if (!go) continue;
-            int code = send_notify(&copy, last[copy.svc]);
+            int code = notify(&copy, last[copy.svc], transport_state[copy.svc]);
             bool ok = code == 200;
             xSemaphoreTake(s_mx, portMAX_DELAY);
             if (s_subs[i].used && !strcmp(s_subs[i].sid, copy.sid)) {
@@ -344,7 +354,8 @@ void gena_notify_now(void)
 {
     if (!s_mx) return;
     char *body[GENA_NSVC];
-    for (int v = 0; v < GENA_NSVC; v++) body[v] = s_body(v);
+    const char *transport_state[GENA_NSVC] = {0};
+    for (int v = 0; v < GENA_NSVC; v++) body[v] = s_body(v, &transport_state[v]);
     for (int i = 0; i < MAX_SUBS; i++) {
         xSemaphoreTake(s_mx, portMAX_DELAY);
         bool go = s_subs[i].used;
@@ -352,8 +363,9 @@ void gena_notify_now(void)
         if (go) s_subs[i].seq++;  // reserve the sequence number first so a concurrent push from the GENA task can't reuse it
         xSemaphoreGive(s_mx);
         if (!go) continue;
-        int code = send_notify(&copy, body[copy.svc]);
-        ESP_LOGI(TAG, "Pushed %s event immediately to %s:%d: %d", SVC_NAME[copy.svc], copy.host, copy.port, code);
+        int code = notify(&copy, body[copy.svc], transport_state[copy.svc]);
+        if (copy.svc != GENA_AVT)
+            ESP_LOGI(TAG, "Pushed %s event immediately to %s:%d: %d", SVC_NAME[copy.svc], copy.host, copy.port, code);
     }
     for (int v = 0; v < GENA_NSVC; v++) free(body[v]);
 }
