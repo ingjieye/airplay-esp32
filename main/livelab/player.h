@@ -24,7 +24,7 @@ typedef struct {
 
 void player_init(void);
 void player_set_uri(const char *uri, const char *meta);
-void player_play(void);
+void player_play(bool allow_replay);  // only a local Play can restart a finished URI without submitting it again
 void player_pause(void);
 void player_stop(void);
 void player_seek(double seconds);
@@ -33,6 +33,7 @@ void player_restore_paused(double seconds);
 // Call before OTA: stop download and decoding, free the compressed-data buffer, set state to paused (track and position kept)
 void player_suspend_for_ota(void);
 bool player_has_error(void);  // current track failed (cleared on track change or a new Play)
+bool player_finished(void);   // current track reached its natural end and is waiting for a URI
 const char *player_state(void);
 double player_position(void);
 double player_duration(void);

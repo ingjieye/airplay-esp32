@@ -1,4 +1,5 @@
 #include "player.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,7 +35,8 @@ static char s_codec[8];
 static volatile int s_rate, s_bits, s_ch;
 static volatile int64_t s_total_frames;    // 0 = unknown
 static volatile int64_t s_base_frame;      // start frame at flush (position after a seek)
-static volatile const char *s_state = "NO_MEDIA_PRESENT";
+static _Atomic(const char *) s_state = "NO_MEDIA_PRESENT";
+static atomic_bool s_finished;            // natural end: the current URI must be submitted again before Play
 static volatile double s_resume_sec;       // playback position before reboot: next Play starts here
 static volatile bool s_restored;           // "paused" restored after reboot: the decoder isn't actually running, Play must start from scratch
 static volatile int64_t s_play_us;         // time Play was received, for measuring start-up latency
@@ -367,8 +369,10 @@ static void decoder_task(void *arg)
         if (s_dec_abort) continue;  // interrupted by Stop / track change, the caller sets the state
         while (output_pending_frames() > 0 && !s_dec_abort) vTaskDelay(pdMS_TO_TICKS(20));  // wait for the buffer to drain
         if (!s_dec_abort) {
+            bool finished = !player_has_error();
+            s_finished = finished;
             s_state = "STOPPED";
-            ESP_LOGI(TAG, "Playback finished%s", s_error[0] ? " (with error)" : "");
+            ESP_LOGI(TAG, "Playback finished: STOPPED (%s)", finished ? "end of track; waiting for URI" : "error");
             livelab_release(OUT_SRC_DLNA);
         }
     }
@@ -463,25 +467,32 @@ void player_set_uri(const char *uri, const char *meta)
     s_seek_frame = -1;  // NetEase sends Seek(0) before pushing a new track; must not carry over to the new track
     s_resume_sec = 0;
     s_restored = false;
+    s_finished = false;
     xSemaphoreGive(s_mx);
     s_state = "STOPPED";
     ESP_LOGI(TAG, "New track: %s - %s (%s)", s_title, s_artist, s_host);
 }
 
-void player_play(void)
+void player_play(bool allow_replay)
 {
+    const char *state = player_state();
+    if (!allow_replay && player_finished()) {
+        ESP_LOGI(TAG, "Ignoring Play after end of track; waiting for SetAVTransportURI");
+        return;
+    }
     if (s_restored) {  // pause restored after reboot: start as if stopped, from the remembered position
         s_restored = false;
-        s_state = "STOPPED";
+        s_state = state = "STOPPED";
     }
-    if (!strcmp((const char *)s_state, "PAUSED_PLAYBACK")) {
+    if (!strcmp(state, "PAUSED_PLAYBACK")) {
         if (output_source() != OUT_SRC_DLNA) livelab_take(OUT_SRC_DLNA);
         output_pause(false);
         s_state = "PLAYING";
         return;
     }
-    if (!strcmp((const char *)s_state, "STOPPED") && s_uri && *s_uri) {
+    if (!strcmp(state, "STOPPED") && s_uri && *s_uri) {
         dec_stop();
+        s_finished = false;
         net_alloc();  // the buffer was freed if an OTA update failed
         livelab_take(OUT_SRC_DLNA);  // latest source wins: pause AirPlay, disconnect Bluetooth
         s_play_us = esp_timer_get_time();
@@ -534,6 +545,7 @@ static void update_start_ms(void)
 }
 
 bool player_has_error(void) { return s_error[0] != 0; }
+bool player_finished(void) { return s_finished; }
 
 void player_suspend_for_ota(void)
 {
@@ -543,7 +555,7 @@ void player_suspend_for_ota(void)
     s_rate = 0;
     heap_caps_free(s_net_store);  // free 1.5 MB of PSRAM so the whole firmware image fits in memory (fast)
     s_net_store = NULL;
-    if (had) player_restore_paused(pos);  // report paused (synced to the controller via events); restore as usual after OTA
+    if (had && !player_finished()) player_restore_paused(pos);  // active track can resume after OTA
     ESP_LOGI(TAG, "Stopped playback before OTA, freed buffer, position %.1f s", pos);
 }
 

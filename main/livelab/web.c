@@ -205,7 +205,7 @@ static esp_err_t control_handler(httpd_req_t *r)
             dlna_set_volume(is_vol ? v : output_volume(), is_vol ? output_muted() : v);
         }
     } else if (!strcmp(src, "dlna") || !strcmp(src, "none")) {
-        if (!strcmp(cmd, "play")) player_play();
+        if (!strcmp(cmd, "play")) player_play(true);
         else if (!strcmp(cmd, "pause")) player_pause();
         else if (!strcmp(cmd, "stop")) player_stop();
         else if (!strncmp(cmd, "seek:", 5)) player_seek(atof(cmd + 5));

@@ -14,9 +14,13 @@ static volatile int s_airplay_rate = 44100, s_bt_rate = 44100;
 
 void livelab_output_take(out_src_t src)
 {
+    // Keep the pull source silent until its clock is configured. In particular,
+    // idle may retain a DLNA rate that differs from AirPlay's remembered rate.
+    if (src == OUT_SRC_AIRPLAY || src == OUT_SRC_BT) {
+        if (output_source() != src) output_set_source(OUT_SRC_NONE);
+        output_set_format(src == OUT_SRC_AIRPLAY ? s_airplay_rate : s_bt_rate, 16);
+    }
     output_set_source(src);
-    if (src == OUT_SRC_AIRPLAY) output_set_format(s_airplay_rate, 16);
-    else if (src == OUT_SRC_BT) output_set_format(s_bt_rate, 16);
 }
 
 esp_err_t audio_output_init(void)
@@ -25,10 +29,10 @@ esp_err_t audio_output_init(void)
     return ESP_OK;
 }
 
-// AirPlay service started: when no other source is using it, the output task pulls data from AirPlay on demand
+// AirPlay service started: acquire its remembered format when the output is idle.
 void audio_output_start(void)
 {
-    if (output_source() == OUT_SRC_NONE) output_set_source(OUT_SRC_AIRPLAY);
+    if (output_source() == OUT_SRC_NONE) livelab_output_take(OUT_SRC_AIRPLAY);
 }
 
 void audio_output_stop(void)

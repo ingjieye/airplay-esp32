@@ -87,7 +87,10 @@ void livelab_take(out_src_t src)
 
 void livelab_release(out_src_t src)
 {
-    if (output_source() == src) livelab_output_take(OUT_SRC_AIRPLAY);  // idle: AirPlay pulls on demand, silence when there's no session
+    // Release ownership without inventing an AirPlay takeover. The output task
+    // keeps sending silence at the last format, avoiding two clock changes
+    // between same-rate tracks. Actual playback events acquire their own format.
+    if (output_source() == src) livelab_output_take(OUT_SRC_NONE);
 }
 
 static bool s_player_up;  // DLNA / player started (only after the network is up)

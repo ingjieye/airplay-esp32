@@ -13,7 +13,8 @@ void livelab_boot_test_nowifi(void);
 
 // Source pre-emption: the latest source wins. take pauses/stops/disconnects other playing sources, then hands the output to src
 void livelab_take(out_src_t src);
-// Source finished (played to the end, stopped): if it still holds the output, return it to idle (AirPlay pulls on demand, silence when there's no session)
+// Source finished (played to the end, stopped): release ownership and send silence
+// at the last format until another source actually takes the output.
 void livelab_release(out_src_t src);
 
 // For the output adapter: each source remembers its own sample rate, switched when it gets the output
