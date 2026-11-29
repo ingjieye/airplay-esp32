@@ -16,6 +16,8 @@ CONFIG_DISPLAY_ENABLED=n
 
 # Output: our own output layer (optical 24bit + 3.5mm, switchable at runtime)
 CONFIG_AUDIO_OUTPUT_LIVELAB=y
+# Keep the DMA silence callback running during flash/cache stalls as well.
+CONFIG_I2S_ISR_IRAM_SAFE=y
 
 # Sockets: AirPlay (RTSP/PTP/mDNS/events/data) + web page + DLNA (separate HTTP, SSDP, download, event notifications)
 CONFIG_LWIP_MAX_SOCKETS=28

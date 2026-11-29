@@ -49,6 +49,21 @@ static bool skip(netstream_t *s, int64_t n)
     return true;
 }
 
+// Complete the lazy reposition without reading data: make stream_pos catch up with pos (by
+// discarding what is close ahead, or restarting the transport from pos). After this, the bytes
+// arriving in the transport buffer are really the ones the decoder will read next.
+void ns_reposition(netstream_t *s)
+{
+    if (s->pos == s->stream_pos) return;
+    int64_t ahead = s->pos - s->stream_pos;
+    if (ahead < 0 || ahead > DISCARD_MAX || !skip(s, ahead)) {
+        s->restart(s->ctx, s->pos);
+        s->restarts++;
+        s->stream_pos = s->pos;
+        s->hist_start = s->pos;  // history window restarts at the new position
+    }
+}
+
 size_t ns_read(netstream_t *s, void *buf, size_t n)
 {
     if (s->size >= 0) {
@@ -74,15 +89,7 @@ size_t ns_read(netstream_t *s, void *buf, size_t n)
         n -= k;
     }
     if (n == 0) return pre;
-    if (s->pos != s->stream_pos) {
-        int64_t ahead = s->pos - s->stream_pos;
-        if (ahead < 0 || ahead > DISCARD_MAX || !skip(s, ahead)) {
-            s->restart(s->ctx, s->pos);
-            s->restarts++;
-            s->stream_pos = s->pos;
-            s->hist_start = s->pos;  // history window restarts at the new position
-        }
-    }
+    ns_reposition(s);
     size_t got = 0;
     while (got < n) {
         size_t r = net_get(s, (uint8_t *)buf + got, n - got);

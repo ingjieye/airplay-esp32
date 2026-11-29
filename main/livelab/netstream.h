@@ -32,6 +32,9 @@ typedef struct {
 enum { NS_SEEK_SET, NS_SEEK_CUR, NS_SEEK_END };
 
 size_t ns_read(netstream_t *s, void *buf, size_t n);
+// Complete the lazy reposition without reading: after it, bytes arriving from the transport are
+// really the ones a following ns_read would return (call before gating on buffered amounts)
+void ns_reposition(netstream_t *s);
 bool ns_seek(netstream_t *s, int offset, int origin);
 bool ns_tell(netstream_t *s, int64_t *cursor);
 // Read the first n bytes of the file into out (for format detection) without changing the logical position; returns bytes actually read

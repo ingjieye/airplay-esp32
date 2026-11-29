@@ -87,6 +87,16 @@ static esp_err_t status_handler(httpd_req_t *r)
         pi.duration, pi.position, pi.file_size, pi.downloaded, pi.consumed);
     ADD("\"buf\":%d,\"bufCap\":%d,\"pcmMs\":%d,\"avgKbps\":%d,\"underruns\":%lu,\"startMs\":%d,\"restarts\":%d,\"decLoad\":%d,",
         pi.buf_bytes, pi.buf_cap, pi.pcm_ms, pi.avg_kbps, (unsigned long)pi.underruns, pi.start_ms, pi.restarts, pi.dec_load);
+    // Stall and buffering metrics (semantics in docs/features/livelab-buffering.md)
+    ADD("\"stalls\":%d,\"missedMs\":%d,\"maxMissedMs\":%d,\"pcmMinMs\":%d,\"netMinKB\":%d,"
+        "\"netWaitMs\":%d,\"bufWaitMs\":%d,\"bufTargetMs\":%d,",
+        pi.stalls, pi.missed_ms, pi.max_missed_ms, pi.pcm_min_ms, pi.net_min_kb, pi.net_wait_ms, pi.buf_wait_ms,
+        pi.buf_target_ms);
+    ADD("\"dmaUnderruns\":%lu,", (unsigned long)pi.dma_underruns);
+    uint32_t render_us, write_us, isr_gap_us;
+    output_timing(&render_us, &write_us, &isr_gap_us);
+    ADD("\"renderMaxUs\":%lu,\"writeMaxUs\":%lu,\"isrGapMaxUs\":%lu,",
+        (unsigned long)render_us, (unsigned long)write_us, (unsigned long)isr_gap_us);
 
     // ---- Current source and "now playing" (AirPlay / Bluetooth come from upstream playback events) ----
     ADDS("source", src);

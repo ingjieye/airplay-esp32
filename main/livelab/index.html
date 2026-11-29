@@ -241,7 +241,9 @@ const I18N = {
     curOut:'当前输出', tapSwitch:'点击切换',
     idleHint:'可以用网易云「连接 DLNA 设备」、iPhone 的 AirPlay 或蓝牙推送到「{0}」',
     avgKbps:'平均码率', liveKbps:'实时码率', fileSize:'文件大小', downloaded:'已下载', buffer:'缓冲', sec:'秒',
-    startMs:'起播耗时', underruns:'断流次数', decCpu:'解码 CPU', host:'音源服务器', outFmt:'输出格式',
+    startMs:'起播耗时', underruns:'欠载块数', dmaUnderruns:'硬件欠载块', stalls:'卡顿次数', missedMs:'累计缺音', maxMissedMs:'最长缺音',
+    netWaitMs:'网络等待', bufWaitMs:'背压等待', pcmMinMs:'PCM 水位', netMinKB:'源缓冲水位', bufTargetMs:'缓冲目标',
+    decCpu:'解码占比(含等待)', host:'音源服务器', outFmt:'输出格式',
     dlnaHint:'网易云 →「连接 DLNA 设备」', apHint:'iPhone 控制中心 → AirPlay', btOff:'此固件未开启蓝牙',
     btHint:'手机蓝牙设置，配对码 05032026',
     ip:'IP 地址', signal:'信号', good:'好', fair:'一般', weak:'弱', dbmQ:'dBm（{0}）', uptime:'运行时间',
@@ -271,7 +273,9 @@ const I18N = {
     curOut:'Current output', tapSwitch:'Tap to switch',
     idleHint:'Cast to "{0}" via NetEase Cloud Music (Connect DLNA device), iPhone AirPlay or Bluetooth',
     avgKbps:'Avg bitrate', liveKbps:'Live bitrate', fileSize:'File size', downloaded:'Downloaded', buffer:'Buffer', sec:'s',
-    startMs:'Start time', underruns:'Underruns', decCpu:'Decode CPU', host:'Source server', outFmt:'Output format',
+    startMs:'Start time', underruns:'Underrun blocks', dmaUnderruns:'DMA underrun blocks', stalls:'Stalls', missedMs:'Missed audio', maxMissedMs:'Longest gap',
+    netWaitMs:'Net wait', bufWaitMs:'Backpressure', pcmMinMs:'PCM low', netMinKB:'Source low', bufTargetMs:'Buffer target',
+    decCpu:'Decode share', host:'Source server', outFmt:'Output format',
     dlnaHint:'NetEase Cloud Music → Connect DLNA device', apHint:'iPhone Control Center → AirPlay', btOff:'Bluetooth not enabled in this firmware',
     btHint:'Phone Bluetooth settings, PIN 05032026',
     ip:'IP address', signal:'Signal', good:'good', fair:'fair', weak:'weak', dbmQ:'dBm ({0})', uptime:'Uptime',
@@ -511,7 +515,15 @@ function render(s) {
       + stat('fileSize', s.size > 0 ? fmtB(s.size) : '—') + stat('downloaded', s.size > 0 ? Math.min(100, s.downloaded / s.size * 100).toFixed(0) + '<small>%</small>' : '—')
       + stat('buffer', s.codec ? (s.avgKbps ? bufSec.toFixed(1) + `<small>${t('sec')}</small>` : fmtB(s.buf)) : '—')
       + stat('startMs', s.startMs >= 0 ? s.startMs + '<small>ms</small>' : '—')
-      + stat('underruns', s.codec ? String(s.underruns) : '—') + stat('decCpu', s.state === 'PLAYING' && s.codec ? s.decLoad + '<small>%</small>' : '—')
+      + stat('underruns', s.codec ? String(s.underruns) : '—')
+      + stat('dmaUnderruns', s.codec ? String(s.dmaUnderruns || 0) : '—')
+      + stat('stalls', s.codec ? String(s.stalls || 0) : '—')
+      + stat('missedMs', s.codec ? (s.missedMs ? s.missedMs + '<small>ms</small>' + (s.maxMissedMs ? `（${t('maxMissedMs')} ${s.maxMissedMs}ms）` : '') : '0<small>ms</small>') : '—')
+      + stat('netWaitMs', s.codec ? (s.netWaitMs ? s.netWaitMs + '<small>ms</small>' : '0<small>ms</small>') : '—')
+      + stat('bufWaitMs', s.codec ? (s.bufWaitMs ? s.bufWaitMs + '<small>ms</small>' : '0<small>ms</small>') : '—')
+      + stat('pcmMinMs', s.codec && s.pcmMinMs >= 0 ? s.pcmMinMs + '<small>ms</small>' : '—')
+      + stat('bufTargetMs', s.bufTargetMs ? '+' + s.bufTargetMs + '<small>ms</small>' : '')
+      + stat('decCpu', (s.state === 'PLAYING' || s.state === 'TRANSITIONING') && s.codec ? s.decLoad + '<small>%</small>' : '—')
       + stat('host', `<span style="font-size:13px;font-weight:500">${esc(s.host || '—')}</span>`);
   } else {
     hist = [];

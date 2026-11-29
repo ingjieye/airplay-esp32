@@ -109,12 +109,45 @@ static char *xml_get(const char *body, const char *tag)
     return o;
 }
 
-static double parse_hms(const char *s)
+// Strict UPnP TIME parser for action arguments: exactly H:MM:SS, digits only (no sign, no
+// fraction, no trailing garbage, no NaN/Inf forms), minutes and seconds within 0..59, hours
+// bounded so the seconds value stays exact. Returns false for anything else (the caller
+// answers 711); it never silently maps garbage to a valid time.
+static bool parse_time_strict(const char *t, double *out)
 {
-    int h = 0, m = 0;
-    double sec = 0;
-    if (s && sscanf(s, "%d:%d:%lf", &h, &m, &sec) == 3) return h * 3600 + m * 60 + sec;
-    return 0;
+    if (!t) return false;
+    long long v[3] = {0, 0, 0};
+    const char *p = t;
+    for (int f = 0; f < 3; f++) {
+        if (!isdigit((unsigned char)*p)) return false;
+        while (isdigit((unsigned char)*p)) {
+            v[f] = v[f] * 10 + (*p - '0');
+            if (v[f] > 99999) return false;  // bounded: keeps the seconds value exact and finite
+            p++;
+        }
+        if (f < 2) {
+            if (*p != ':') return false;
+            p++;
+        }
+    }
+    if (v[1] > 59 || v[2] > 59) return false;
+    double sec = (double)(v[0] * 3600 + v[1] * 60 + v[2]);
+    if (*p == '.') {  // fractional seconds (e.g. 01:02:03.5) are legal time-of-day values
+        p++;
+        if (!isdigit((unsigned char)*p)) return false;
+        double frac = 0, scale = 0.1;
+        int digits = 0;
+        while (isdigit((unsigned char)*p)) {
+            frac += (*p - '0') * scale;
+            scale /= 10;
+            p++;
+            if (++digits > 6) return false;  // bounded precision keeps the value well-defined
+        }
+        sec += frac;
+    }
+    if (*p) return false;  // trailing garbage (nan/inf spellings are not digits and fail earlier)
+    *out = sec;            // finite by construction: bounded integer plus bounded fraction
+    return true;
 }
 
 static void fmt_hms(char *o, size_t n, int s)
@@ -171,18 +204,34 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *svc, const char *act, co
     if (!strcmp(act, "SetAVTransportURI")) {
         char *uri = xml_get(body, "CurrentURI");
         char *meta = xml_get(body, "CurrentURIMetaData");
-        player_set_uri(uri, meta);
-        xSemaphoreTake(g_uri_mx, portMAX_DELAY);
-        free(g_uri_esc);
-        free(g_meta_esc);
-        g_uri_esc = xml_escape(uri);
-        g_meta_esc = xml_escape(meta);
-        xSemaphoreGive(g_uri_mx);
+        // The player must have fully stopped (verified handshake) before we accept the new URI;
+        // on failure nothing is swapped and the controller gets an error instead of a fake OK
+        bool ok = player_set_uri(uri, meta);
+        if (ok) {
+            xSemaphoreTake(g_uri_mx, portMAX_DELAY);
+            free(g_uri_esc);
+            free(g_meta_esc);
+            g_uri_esc = xml_escape(uri);
+            g_meta_esc = xml_escape(meta);
+            xSemaphoreGive(g_uri_mx);
+        }
         free(uri);
         free(meta);
+        if (!ok) {
+            ESP_LOGE(TAG, "SetAVTransportURI refused: the previous track would not stop in time");
+            return soap_fault(r, 501, "Action Failed");
+        }
         return soap_reply(r, svc, act, NULL);
     }
-    if (!strcmp(act, "SetNextAVTransportURI")) return soap_reply(r, svc, act, NULL);  // no gapless playback, ignore
+    if (!strcmp(act, "SetNextAVTransportURI")) {
+        // Optional action in AVTransport:1, not implemented yet (phase 2 adds the queue plus
+        // bounded prefetch, see docs/features/livelab-buffering.md) and therefore not declared
+        // in the SCPD; the required NextAVTransportURI state variable and GetMediaInfo's
+        // NextURI arguments stay. This handler only guards a controller that calls the
+        // undeclared action anyway: 401, never a fake success.
+        ESP_LOGI(TAG, "SetNextAVTransportURI: not supported yet, refusing (no queue)");
+        return soap_fault(r, 401, "Invalid Action");
+    }
     if (!strcmp(act, "Play")) { player_play(false); return soap_reply(r, svc, act, NULL); }
     if (!strcmp(act, "Pause")) {
         // Pause received while not playing: the controller thinks we're still playing (e.g. it missed an event); re-push the actual state so it corrects itself
@@ -192,14 +241,36 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *svc, const char *act, co
     }
     if (!strcmp(act, "Stop")) { player_stop(); return soap_reply(r, svc, act, NULL); }
     if (!strcmp(act, "Seek")) {
+        // UPnP AVTransport:1 error codes: 710 Seek mode not supported, 711 Illegal seek target.
+        // Only REL_TIME/ABS_TIME are implemented. Seek(0) before any URI (NetEase's opening
+        // pattern) stays a successful no-op, as controllers rely on it.
         char *unit = xml_get(body, "Unit"), *t = xml_get(body, "Target");
-        if (unit && (!strcmp(unit, "REL_TIME") || !strcmp(unit, "ABS_TIME"))) player_seek(parse_hms(t));
-        ESP_LOGI(TAG, "Seek %s %s", unit ? unit : "?", t ? t : "?");
+        if (!unit || (strcmp(unit, "REL_TIME") && strcmp(unit, "ABS_TIME"))) {
+            ESP_LOGI(TAG, "Seek %s %s: unsupported mode", unit ? unit : "?", t ? t : "?");
+            free(unit);
+            free(t);
+            return soap_fault(r, 710, "Seek mode not supported");
+        }
+        double sec;
+        // One strict parse (finite, bounded, fully consumed); 00:99:99, 00:00:nan, 00:00:02x are all 711
+        if (!parse_time_strict(t, &sec)) {
+            ESP_LOGI(TAG, "Seek %s %s: illegal target", unit, t ? t : "?");
+            free(unit);
+            free(t);
+            return soap_fault(r, 711, "Illegal seek target");
+        }
+        player_seek(sec);
+        ESP_LOGI(TAG, "Seek %s %s", unit, t);
         free(unit);
         free(t);
         return soap_reply(r, svc, act, NULL);
     }
-    if (!strcmp(act, "Next") || !strcmp(act, "Previous")) return soap_reply(r, svc, act, NULL);
+    if (!strcmp(act, "Next") || !strcmp(act, "Previous")) {
+        // Required actions in AVTransport:1, kept declared in the SCPD; without a queue there is
+        // nothing to move to, which the spec's own error table for Next() covers with 701
+        ESP_LOGI(TAG, "%s: no next/previous item (no queue)", act);
+        return soap_fault(r, 701, "Transition not available");
+    }
     if (!strcmp(act, "GetTransportInfo")) {
         static const char *last;
         static int polls;
@@ -231,9 +302,12 @@ static esp_err_t handle_avt(httpd_req_t *r, const char *svc, const char *act, co
         fmt_hms(du, sizeof du, (int)player_duration());
         bool has_media = g_uri_esc && *g_uri_esc;
         char *o = NULL;
+        // NextURI/NextURIMetaData are part of the action signature and the state variables are
+        // required; the spec says a device without the feature must report NOT_IMPLEMENTED
         asprintf(&o,
                  "<NrTracks>%d</NrTracks><MediaDuration>%s</MediaDuration><CurrentURI>%s</CurrentURI>"
-                 "<CurrentURIMetaData>%s</CurrentURIMetaData><NextURI></NextURI><NextURIMetaData></NextURIMetaData>"
+                 "<CurrentURIMetaData>%s</CurrentURIMetaData><NextURI>NOT_IMPLEMENTED</NextURI>"
+                 "<NextURIMetaData>NOT_IMPLEMENTED</NextURIMetaData>"
                  "<PlayMedium>%s</PlayMedium><RecordMedium>NOT_IMPLEMENTED</RecordMedium>"
                  "<WriteStatus>NOT_IMPLEMENTED</WriteStatus>",
                  has_media ? 1 : 0, du, g_uri_esc ? g_uri_esc : "", g_meta_esc ? g_meta_esc : "",
@@ -360,9 +434,15 @@ typedef struct { const char *name, *args; } action_t;
 // vars format: "name:type,...", a leading ! on the name means sendEvents=yes
 
 #define IID "+InstanceID=A_ARG_TYPE_InstanceID"
+// The SCPD keeps the full AVTransport:1 action list (Next/Previous are required, SetNextAVTransportURI
+// optional per the spec): the handlers answer what the device does not do with proper faults
+// instead of fake successes, so the service contract stays intact
+// SetNextAVTransportURI is the one OPTIONAL action of the template and is not implemented:
+// it is left out of the SCPD instead of being declared and permanently answering 401. The
+// REQUIRED Next/Previous stay declared, and so do the NextAVTransportURI state variables
+// (referenced by GetMediaInfo), which report NOT_IMPLEMENTED as the spec mandates.
 static const action_t AVT_ACTS[] = {
     {"SetAVTransportURI", IID ";+CurrentURI=AVTransportURI;+CurrentURIMetaData=AVTransportURIMetaData"},
-    {"SetNextAVTransportURI", IID ";+NextURI=NextAVTransportURI;+NextURIMetaData=NextAVTransportURIMetaData"},
     {"GetMediaInfo", IID ";-NrTracks=NumberOfTracks;-MediaDuration=CurrentMediaDuration;-CurrentURI=AVTransportURI;"
                      "-CurrentURIMetaData=AVTransportURIMetaData;-NextURI=NextAVTransportURI;"
                      "-NextURIMetaData=NextAVTransportURIMetaData;-PlayMedium=PlaybackStorageMedium;"
@@ -751,7 +831,7 @@ static void on_shutdown(void)
 {
     // Pause first and push PAUSED to the controller: controllers ignore STOPPED after boot (tested with NetEase),
     // so tell it we're paused before the reboot; after the reboot pressing play on the controller sends Play and resumes from the same position
-    if (!strcmp(player_state(), "PLAYING")) {
+    if (!strcmp(player_control_state(), "PLAYING")) {
         player_pause();
         gena_notify_now();
     }
@@ -764,8 +844,9 @@ void dlna_start(httpd_handle_t h, const char *ip, int port)
     strlcpy(g_ip, ip, sizeof g_ip);
     g_port = port;
     settings_get_device_name(g_name, sizeof g_name);
-    // Keep the description cache key stable across reboots. Update the seed if the descriptors change.
-    g_config_id = 0xc78f81;
+    // Keep the description cache key stable across reboots. Update the seed if the descriptors change
+    // (0xc78f82: the optional SetNextAVTransportURI action is no longer declared in the SCPD).
+    g_config_id = 0xc78f82;
     for (const unsigned char *p = (const unsigned char *)g_name; *p; p++)
         g_config_id = (g_config_id ^ *p) * 16777619u;
     g_config_id &= 0xffffffu;

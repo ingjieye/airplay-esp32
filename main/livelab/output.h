@@ -35,9 +35,18 @@ int output_write(const int32_t *frames, int n, volatile bool *abort, int max_pen
 void output_flush(void);                 // drop unplayed PCM, reset the play counter, prebuffer again
 void output_pause(bool pause);
 void output_set_active(bool active);     // whether the decoder is continuously feeding data (for counting underruns and deciding whether to prebuffer)
+bool output_buffering(void);             // DLNA is actively filling its decoded-PCM reserve
 uint64_t output_played_frames(void);     // frames actually played since the flush
 int output_pending_frames(void);
 uint32_t output_underruns(void);
+uint32_t output_dma_underruns(void);      // hardware TX descriptors missed by the writer (distinct from PCM underruns)
+void output_timing(uint32_t *render_us, uint32_t *write_us, uint32_t *isr_gap_us);
+void output_reset_timing(void);
+// Audible-gap (stall) metrics, per track: reset only by output_reset_stalls(), never by a seek
+uint32_t output_gap_count(void);         // audible-gap events in the current track
+uint64_t output_gap_total_us(void);      // cumulative audible-gap (silence-padded) time
+uint64_t output_gap_max_us(void);        // longest single gap
+void output_reset_stalls(void);          // new track: reset underrun blocks and gap metrics
 int64_t output_first_audio_us(void);     // time the first frame after a flush was actually played, 0 if not yet
 
 // For AirPlay sync: frames handed to I2S but not yet played (including the block being assembled), and the sample time

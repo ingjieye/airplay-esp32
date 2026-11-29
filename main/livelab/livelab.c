@@ -59,8 +59,8 @@ void livelab_take(out_src_t src)
     out_src_t cur = output_source();
     // First stop other sources that are playing: DLNA stops (NetEase receives STOPPED), AirPlay asks the phone to pause via DACP,
     // Bluetooth is disconnected outright (staying connected slows WiFi, and both lossless DLNA and AirPlay need bandwidth)
-    if (src != OUT_SRC_DLNA && (cur == OUT_SRC_DLNA || !strcmp(player_state(), "PLAYING") ||
-                                !strcmp(player_state(), "PAUSED_PLAYBACK"))) {
+    if (src != OUT_SRC_DLNA && (cur == OUT_SRC_DLNA || !strcmp(player_control_state(), "PLAYING") ||
+                                !strcmp(player_control_state(), "PAUSED_PLAYBACK"))) {
         ESP_LOGI(TAG, "%s pre-empts: stopping DLNA", output_source_name(src));
         player_stop();
     }
