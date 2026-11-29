@@ -9,6 +9,9 @@ set -e
 cd "$(dirname "$0")/.."
 B=build_sim
 S=${SIM_PORT_OFFSET:-0}
+# The IDF venv must be pinned before export.sh: the default python3 may be newer than the one
+# the toolchain was installed with (export.sh would fail and, with set -e, QEMU would never start)
+export IDF_PYTHON_ENV_PATH=${IDF_PYTHON_ENV_PATH:-$HOME/.espressif/python_env/idf6.1_py3.10_env}
 source ~/esp/esp-idf-v6.1/export.sh >/dev/null 2>&1
 # KEEP_FLASH=1: reuse this instance's previous flash image (keeps NVS, simulates a reboot). The image, otadata and
 # efuse files carry the port offset in their name, so parallel instances don't overwrite each other's flash.

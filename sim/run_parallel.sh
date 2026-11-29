@@ -2,8 +2,10 @@
 # Run the whole suite in N parallel QEMU shards (default 4): each shard is `python3 sim/test_sim.py --shard I/N`
 # with its own port offset and flash image (see sim/qemu_run.sh). Per-shard output is collected in
 # build_sim/parallel/shard<I>.log; a combined summary is printed and the exit code is non-zero if any shard failed.
-set -u
+set -eu
 cd "$(dirname "$0")/.."
+/usr/bin/python3 sim/test_pcm_ring.py
+/usr/bin/python3 sim/test_dma_silence.py
 N=${1:-4}
 LOGS=build_sim/parallel
 mkdir -p "$LOGS"

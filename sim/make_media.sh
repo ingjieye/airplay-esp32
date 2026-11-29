@@ -13,6 +13,7 @@ gen() { # name sample_rate bit_depth seconds
     -ar "$2" -sample_fmt $fmt $extra -c:a flac "$1"
 }
 gen t44_16.flac 44100 16 20
+gen t44_tiny.flac 44100 16 1  # shorter than the 3 s startup prebuffer target: EOF must end the wait
 gen t48_24.flac 48000 24 15
 gen t96_24.flac 96000 24 8
 gen t192_24.flac 192000 24 3

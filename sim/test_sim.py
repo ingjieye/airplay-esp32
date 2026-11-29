@@ -57,8 +57,11 @@ NET_DELAY_S, NET_RATE = 0.08, 2 * 1024 * 1024  # simulate CDN + WiFi: 80 ms time
 
 
 class MediaHandler(http.server.BaseHTTPRequestHandler):
-    drop_once = {}  # file name -> disconnect after this many bytes on the first request (simulates a network drop)
-    requests = []
+    # file name (with query) -> disconnect after this many bytes on the first request (simulates a network drop)
+    drop_once = {}
+    requests = []          # (full path with query, Range header) per request
+    if_ranges = []         # If-Range header per request (None when absent)
+    serve_count = {}       # full path -> how many times served (for the change behaviour)
 
     def log_message(self, *a):
         pass
@@ -67,41 +70,99 @@ class MediaHandler(http.server.BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         path = path.lstrip("/")
         q = dict(kv.split("=", 1) for kv in query.split("&") if "=" in kv)
-        MediaHandler.requests.append((path, self.headers.get("Range")))
+        full = path + (("?" + query) if query else "")
+        MediaHandler.requests.append((full, self.headers.get("Range")))
+        MediaHandler.if_ranges.append(self.headers.get("If-Range"))
         f = os.path.join(MEDIA, path)
         if not os.path.isfile(f):
             self.send_error(404)
             return
         data = open(f, "rb").read()
+        nth = MediaHandler.serve_count.get(full, 0)
+        MediaHandler.serve_count[full] = nth + 1
+        # Resource changed after the first fetch: the old ETag no longer matches, so a correct
+        # server answers the resume with a full 200 body of the new bytes and no Content-Range.
+        # The firmware must refuse to splice it (it cannot detect same-size same-range changes
+        # without a checksum; that accepted risk is documented).
+        changed_resume = q.get("change") == "1" and nth > 0
+        if changed_resume:
+            data = (b"\x55\xaa" * (len(data) // 2 + 1))[: len(data)]
+        if q.get("hang") == "1":  # accept the connection but never answer: no first byte at all
+            time.sleep(60)  # daemon thread: the socket stays open until the device gives up
+            return
+        chunktrunc = q.get("chunktrunc") == "1"  # chunked body that is cut off before the final chunk
+        etagflip = q.get("etagflip") == "1"  # correct range on resume, but a different strong ETag
+        badlen = q.get("badlen") == "1"  # Content-Length disagrees with the declared range
+        nocl = q.get("nocl") == "1"  # neither Content-Length nor chunked: the body ends at the connection close
+        etagmid = q.get("etagmid") == "1"  # strong ETag of 80 bytes: fully storable, must be used
+        etaglong = q.get("etaglong") == "1"  # strong ETag of 120 bytes: too long to store, unusable
+        rate = float(q.get("rate", NET_RATE))  # throttle this response to N bytes/s (CDN-like)
+        chunked = q.get("chunked") == "1"
+        stall_ms = int(q["stall"]) if "stall" in q else 0
+        stall_reqs = int(q.get("stallreqs", 1))  # how many consecutive requests stall
         start, end = 0, len(data) - 1
         m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range") or "")
-        if m:
+        if m and q.get("no206") != "1" and not changed_resume:
             start = int(m.group(1))
             if m.group(2):
                 end = min(end, int(m.group(2)))
+            if q.get("badrange") == "1":
+                start = max(start - 1000, 0)  # lie about the start: the firmware must refuse, not splice
+                body_from = start
+            else:
+                body_from = start
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
         else:
+            body_from = 0
             self.send_response(200)
         ctype = q.get("ctype", "audio/flac" if path.endswith(".flac") else "audio/mpeg").replace("%2F", "/")
         self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(end - start + 1))
+        if nocl:
+            pass  # neither Content-Length nor chunked: close-delimited body (HTTP/1.0 style)
+        elif chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        else:
+            self.send_header("Content-Length", str(end - start + 1 + (500 if badlen and start > 0 else 0)))
+        if q.get("change") == "1" and nth == 0:
+            self.send_header("ETag", '"ll-change-v1"')  # strong ETag: the resume may carry If-Range
+        if etagflip:
+            self.send_header("ETag", '"ll-flip-a"' if nth == 0 else '"ll-flip-b"')  # same size, different resource
+        if etagmid:
+            self.send_header("ETag", '"' + "m" * 78 + '"')  # 80 bytes with quotes: fits the session validator
+        if etaglong:
+            self.send_header("ETag", '"' + "L" * 118 + '"')  # 120 bytes with quotes: over the validator buffer
         self.end_headers()
-        body = data[start:end + 1]
-        drop = MediaHandler.drop_once.pop(path, None)
+        body = data[body_from:end + 1]  # in badrange mode this starts where the (wrong) header claims
+        if chunktrunc:
+            # keep 90% of the remaining range each time: the resumes converge towards the end and
+            # the per-failure progress shrinks below the 64 KiB budget, so the retries run out
+            body = body[: len(body) * 9 // 10]
+        drop = MediaHandler.drop_once.pop(full, None)
         if drop is not None and drop < len(body):
             body = body[:drop]
         try:
             time.sleep(NET_DELAY_S)
             t0, chunk = time.time(), 16384
             for i in range(0, len(body), chunk):
-                self.wfile.write(body[i:i + chunk])
-                ahead = (i + chunk) / NET_RATE - (time.time() - t0)
+                piece = body[i:i + chunk]
+                if stall_ms and nth < stall_reqs and start + i >= len(data) // 4:
+                    # stall at an absolute file position: the first request reaches it a quarter in,
+                    # every stalled resume is already past it and stalls immediately, so consecutive
+                    # stalled requests add up to one long outage instead of a sawtooth
+                    time.sleep(stall_ms / 1000)  # the source stops delivering (stallreqs requests)
+                if chunked:
+                    self.wfile.write(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+                else:
+                    self.wfile.write(piece)
+                ahead = (i + len(piece)) / rate - (time.time() - t0)
                 if ahead > 0:
                     time.sleep(ahead)
-            if drop is not None:
+            if chunked and not chunktrunc:
+                self.wfile.write(b"0\r\n\r\n")  # the terminating chunk the firmware must require
+            if drop is not None or chunktrunc:
                 self.wfile.flush()
-                self.connection.shutdown(socket.SHUT_RDWR)  # disconnect midway
+                self.connection.shutdown(socket.SHUT_RDWR)  # disconnect midway (or: unterminated body)
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
@@ -249,7 +310,7 @@ SVC = {"AVTransport": "urn:schemas-upnp-org:service:AVTransport:1",
        "ConnectionManager": "urn:schemas-upnp-org:service:ConnectionManager:1"}
 
 
-def soap(svc, action, *, service_type=None, **args):
+def soap(svc, action, *, service_type=None, timeout=10, **args):
     service_type = service_type or SVC[svc]
     body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
     xml = (f'<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
@@ -258,12 +319,32 @@ def soap(svc, action, *, service_type=None, **args):
     req = urllib.request.Request(f"{DLNA}/{svc}/control", data=xml.encode(), method="POST", headers={
         "Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{service_type}#{action}"'})
     t = time.time()
-    with urllib.request.urlopen(req, timeout=10) as r:
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         text = r.read().decode()
     if f'xmlns:u="{service_type}"' not in text:
         raise Fail(f"{action} response namespace does not match {service_type}")
     Stats.soap_lat.append(time.time() - t)
     return dict(re.findall(r"<(\w+)>([^<]*)</\1>", text))
+
+
+def soap_raw(svc, action, *, service_type=None, timeout=10, **args):
+    """Like soap(), but returns (http status, body) instead of raising: for asserting fault codes"""
+    service_type = service_type or SVC[svc]
+    body = "".join(f"<{k}>{escape(str(v))}</{k}>" for k, v in args.items())
+    xml = (f'<?xml version="1.0" encoding="utf-8"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+           f's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+           f'<u:{action} xmlns:u="{service_type}">{body}</u:{action}></s:Body></s:Envelope>')
+    req = urllib.request.Request(f"{DLNA}/{svc}/control", data=xml.encode(), method="POST", headers={
+        "Content-Type": 'text/xml; charset="utf-8"', "SOAPACTION": f'"{service_type}#{action}"'})
+    return _soap_post(req, timeout)
+
+
+def _soap_post(req, timeout):
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf8", "replace")
 
 
 def status():
@@ -285,13 +366,13 @@ def didl(title, artist="Test Artist", album="Test Album"):
             f'</item></DIDL-Lite>')
 
 
-def netease_push(name, title=None):
+def netease_push(name, title=None, timeout=10):
     """In the measured NetEase order: Seek(0) -> SetAVTransportURI -> Play -> Play"""
-    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:00")
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:00", timeout=timeout)
     soap("AVTransport", "SetAVTransportURI", InstanceID=0, CurrentURI=f"http://{GUEST_HOST}:{MEDIA_PORT}/{name}",
-         CurrentURIMetaData=didl(title or name))
-    soap("AVTransport", "Play", InstanceID=0, Speed=1)
-    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+         CurrentURIMetaData=didl(title or name), timeout=timeout)
+    soap("AVTransport", "Play", InstanceID=0, Speed=1, timeout=timeout)
+    soap("AVTransport", "Play", InstanceID=0, Speed=1, timeout=timeout)
 
 
 def poll(seconds, until=None):
@@ -619,7 +700,9 @@ def sc_startup(sink):
     netease_push("t44_cover24.flac", "24bit with 400KB cover")
     state, st = poll(10, until=lambda s, w: w["startMs"] >= 0)
     print(f"  · start-up latency {st['startMs']} ms, {st['restarts']} HTTP re-requests")
-    check(0 <= st["startMs"] < 500, f"start-up latency with a 400KB cover {st['startMs']} ms (must be < 500 ms)")
+    # The adaptive startup prebuffer adds the time to fill ~3 s of audio on top of connect + parse
+    # (135 KB for this track, ~70 ms at the simulator's 2 MB/s)
+    check(0 <= st["startMs"] < 2000, f"start-up latency with a 400KB cover {st['startMs']} ms (must be < 2000 ms incl. prebuffer)")
     log = open(SERIAL_LOG, "rb").read()[pos:].decode("utf8", "replace")
     for l in log.splitlines():
         if "Start-up phases" in l or "Output format" in l or "Channel status" in l:
@@ -636,6 +719,221 @@ def sc_startup(sink):
     nz = np.nonzero(np.any(samples[sw:] != 0, axis=1))[0]
     lead = (nz[0] if len(nz) else 0) / 48000
     check(lead >= 0.25, f"after switching to 48kHz, {lead * 1000:.0f} ms of silence before audio (must be >= 250 ms, for the speaker to relock)")
+
+
+def sc_rebuffer(sink):
+    """Adaptive prebuffering: a marginal source starts only after the playable-seconds target
+    (TRANSITIONING meanwhile, no stalls), a mid-download source stall is counted and recovered,
+    Pause/Seek/Stop during buffering are honoured promptly, and a file shorter than the target
+    plays out instead of waiting forever"""
+    EventHandler.events.clear()
+    code, sid, _ = subscribe("AVTransport", "/rebuffer")
+    check(code == 200 and sid, "subscribed to AVTransport for the buffering states")
+    size = os.path.getsize(os.path.join(MEDIA, "t44_16.flac"))
+    rate = int(size / 20 * 1.05)  # source delivers just 5% faster than real time
+    # -- marginal source: start only after the target, then play without stalls
+    mark = sink.mark()
+    netease_push(f"t44_16.flac?rate={rate}", "Slow source")
+    check(wait_event(sid, 0, state="TRANSITIONING", timeout=15) is not None,
+          "TRANSITIONING while the startup buffer fills, not a fake PLAYING")
+    state, st = poll(20, until=lambda s, w: w["startMs"] >= 0)
+    check(state == "PLAYING", f"PLAYING once buffered ({state})")
+    check(st["startMs"] >= 1500, f"started after prebuffering, not immediately ({st['startMs']} ms)")
+    check(st["stalls"] == 0 and st["underruns"] == 0,
+          f"no stalls on the marginal source (stalls {st['stalls']}, underrun blocks {st['underruns']})")
+    state, st = poll(45, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "slow-source track played to the end")
+    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+    # -- a short source stall: with the 3 s read timeout the download reconnects and refills
+    #    long before the ~13 s buffer runway, so playback continues without an audible gap
+    mark = sink.mark()
+    netease_push(f"t44_16.flac?rate={rate}&stall=4000", "Stall recovery")
+    state, st = poll(60, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "recovered from a 4 s source stall and finished")
+    check(st["stalls"] == 0 and st["missedMs"] == 0,
+          f"short stall recovered invisibly (stalls {st['stalls']}, {st['missedMs']} ms missed)")
+    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+    # -- a stall that outlasts the buffer runway (five consecutive 4 s stalled requests): the
+    #    buffer runs dry, the audible gap is counted, and the track still finishes bit-perfect
+    poll(5, until=lambda s, w: w["pcmMs"] == 0)  # let the previous track drain before the mark
+    mark = sink.mark()
+    netease_push(f"t44_16.flac?rate={rate}&stall=4000&stallreqs=5", "Long stall")
+    state, st = poll(90, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "recovered from a stall longer than the buffer and finished")
+    check(st["stalls"] >= 1, f"stall counted ({st['stalls']} stalls, {st['missedMs']} ms missed, max {st['maxMissedMs']} ms)")
+    check(st["missedMs"] > 0, f"missing-audio time counted ({st['missedMs']} ms)")
+    # gap structure: no audible run shorter than 0.3 s — a block that leaked between the underrun
+    # and the rebuffer gate would show up as a ~4 ms audible blip inside the silence. (The sink
+    # stream is the device's real S/PDIF output; long runs may be split by sink reconnects, but a
+    # blip is always short.) Also require a real silence of >= 1 s: the gap must have existed.
+    samples, _, _ = decode_spdif(sink.since(mark))
+    aud = np.any(samples != 0, axis=1)  # distinguish padding from quiet, valid audio samples
+    d = np.diff(aud.astype(np.int8))
+    a_starts = ([0] if len(aud) and aud[0] else []) + list(np.flatnonzero(d == 1) + 1)
+    a_ends = list(np.flatnonzero(d == -1) + 1) + ([len(aud)] if len(aud) and aud[-1] else [])
+    run_ms = sorted((e - s) * 1000 // 44100 for s, e in zip(a_starts, a_ends))
+    s_starts = ([0] if len(aud) and not aud[0] else []) + list(np.flatnonzero(d == -1) + 1)
+    s_ends = list(np.flatnonzero(d == 1) + 1) + ([len(aud)] if len(aud) and not aud[-1] else [])
+    max_silent_ms = max((e - s) * 1000 // 44100 for s, e in zip(s_starts, s_ends)) if s_starts else 0
+    check(bool(run_ms) and min(run_ms) >= 300,
+          f"no audible blip before the gate (audible run lengths ms: {run_ms})")
+    check(max_silent_ms >= 1000, f"the stall produced a real audible gap (longest silence {max_silent_ms} ms)")
+    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+    # -- Seek while the underrun gate is waiting: cancel that wait, restore active feeding,
+    #    and play the requested tail rather than stopping the track or retaining a stale gate.
+    mark = sink.mark()
+    netease_push(f"t44_16.flac?rate={rate}&stall=4000&stallreqs=5&seekcase=1", "Seek out of rebuffer")
+    state, st = poll(45, until=lambda s, w: w["position"] > 1 and w["bufTargetMs"] == 2000)
+    check(st["position"] > 1 and st["bufTargetMs"] == 2000,
+          f"reached the underrun recovery gate ({state}, position {st['position']:.1f}, target {st['bufTargetMs']} ms)")
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:10")
+    state, st = poll(30, until=lambda s, w: w["position"] >= 10.5 or bool(w["error"]))
+    check(state == "PLAYING" and not st["error"] and st["position"] >= 10.5,
+          f"Seek cancels recovery and resumes playback ({state}, {st['position']:.1f}, {st['error']})")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], "seeked track finishes normally")
+    verify_audio(sink, mark, "t44_16.flac", 16, 44100, offset_s=10)
+    # -- controls during buffering: Pause, Seek, Stop must act, not block
+    EventHandler.events.clear()
+    rate = size // 20  # exactly real time: the startup wait lasts ~3 s
+    netease_push(f"t44_16.flac?rate={rate}", "Cancel test")
+    check(wait_event(sid, 0, state="TRANSITIONING", timeout=15) is not None, "buffering again")
+    ti = soap("AVTransport", "GetTransportInfo", InstanceID=0)
+    check(ti["CurrentTransportState"] == "TRANSITIONING", f"polling sees TRANSITIONING ({ti['CurrentTransportState']})")
+    soap("AVTransport", "Pause", InstanceID=0)
+    check(wait_event(sid, 0, state="PAUSED_PLAYBACK", timeout=5) is not None, "Pause during buffering takes effect")
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)  # resume the buffering wait, no seek yet
+    state, st = poll(25, until=lambda s, w: s == "PLAYING")
+    check(state == "PLAYING", f"Play resumes the buffering wait ({state})")
+    check(st["stalls"] == 0 and st["missedMs"] == 0,
+          f"the pause added no missing audio (stalls {st['stalls']}, {st['missedMs']} ms)")
+    t0 = time.time()
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:02")
+    check(time.time() - t0 < 3, "Seek during buffering is honoured promptly")
+    state, st = poll(25, until=lambda s, w: w["position"] >= 2.5)
+    check(state == "PLAYING" and st["position"] >= 2.5, f"playing past the seek point ({st['position']:.1f})")
+    t0 = time.time()
+    soap("AVTransport", "Stop", InstanceID=0)
+    check(time.time() - t0 < 3, "Stop during buffering returns promptly")
+    state, st = poll(5, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "stopped cleanly out of buffering")
+    # -- a file shorter than the target: EOF ends the wait, the track plays out
+    mark = sink.mark()
+    netease_push("t44_tiny.flac", "Tiny file")
+    state, st = poll(15, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"short file played out at EOF ({st['error']})")
+    verify_audio(sink, mark, "t44_tiny.flac", 16, 44100)
+    # -- a source that never sends the first byte: SetURI/Play/Stop and consecutive track changes
+    #    all stay bounded (the handshake waits at most one HTTP read timeout, never forever)
+    t0 = time.time()
+    netease_push("t44_16.flac?hang=1", "No first byte", timeout=20)
+    check(time.time() - t0 < 15, f"SetURI+Play accepted while the source hangs ({time.time() - t0:.1f} s)")
+    state, st = poll(10, until=lambda s, w: s == "TRANSITIONING")
+    check(state == "TRANSITIONING", f"buffering while the source is silent ({state})")
+    t0 = time.time()
+    soap("AVTransport", "Stop", InstanceID=0, timeout=20)
+    stop_s = time.time() - t0
+    check(stop_s < 15, f"Stop with a hung source returns in bounded time ({stop_s:.1f} s)")
+    state, st = poll(5, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "STOPPED after the hung source")
+    check(not st["error"], f"no phantom error after cancelling a hung source ({st['error']})")
+    netease_push("t44_16.flac?hang=1", "Hang 2", timeout=20)
+    time.sleep(1)
+    t0 = time.time()
+    netease_push("t44_16.flac?hang=1", "Hang 3", timeout=20)  # replace one hung track with another
+    check(time.time() - t0 < 20, f"track change while another hung source is loaded ({time.time() - t0:.1f} s)")
+    t0 = time.time()
+    soap("AVTransport", "Stop", InstanceID=0, timeout=20)
+    check(time.time() - t0 < 15, f"Stop after consecutive hung tracks ({time.time() - t0:.1f} s)")
+    # -- and the pipeline still works after all the hanging
+    mark = sink.mark()
+    netease_push("t44_16.flac", "After the hangs")
+    state, st = poll(20, until=lambda s, w: w["startMs"] >= 0)
+    check(state == "PLAYING" and not st["error"], f"plays normally after hung sources ({state}, {st['error']})")
+    state, st = poll(60, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "finished the track after the hung sources")
+    verify_audio(sink, mark, "t44_16.flac", 16, 44100)
+
+
+def sc_http_proto(sink):
+    """HTTP download semantics: a chunked body ends cleanly, a lying Content-Range, a server that
+    ignores Range and a resource that changed under the resume are all refused, never spliced"""
+    # -- chunked transfer: a legitimate end of body without Content-Length (206 + chunked)
+    mark = sink.mark()
+    netease_push("t44_16s.flac?chunked=1", "Chunked")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"chunked body played to the end ({st['error']})")
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
+    # -- chunked on a 200 full-body response: same completion rule, no Content-Range involved
+    mark = sink.mark()
+    netease_push("t44_16s.flac?chunked=1&no206=1", "Chunked 200")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"200 chunked body played to the end ({st['error']})")
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
+
+    def broken(name, expect):
+        """Disconnect mid-download; the resume response is broken in a specific way"""
+        EventHandler.events.clear()
+        code, sid, _ = subscribe("AVTransport", "/http-proto")
+        MediaHandler.drop_once[name] = 200_000
+        netease_push(name, "Broken resume")
+        state, st = poll(20, until=lambda s, w: w["error"] != "")
+        check(expect in st["error"], f"{name}: refused with {st['error']}")
+        time.sleep(0.5)
+        body = next((e[4] for e in reversed(EventHandler.events) if e[1] == sid), "")
+        check("ERROR_OCCURRED" in body, "controller told about the failure (ERROR_OCCURRED)")
+        state, st = poll(10, until=lambda s, w: s == "STOPPED")
+        check(state == "STOPPED", "state STOPPED after the download error")
+        urllib.request.urlopen(urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE",
+                                                      headers={"SID": sid}), timeout=10)
+
+    broken("t44_16s.flac?badrange=1", "Content-Range")
+    broken("t44_16s.flac?no206=1", "full body")
+    n_ir = len(MediaHandler.if_ranges)
+    broken("t44_16s.flac?change=1", "full body")
+    check(any(MediaHandler.if_ranges[n_ir:]), "the resume carried If-Range from the saved ETag")
+    # -- same range, different strong ETag on resume: the two responses are different resources,
+    #    so the resume must be refused even though the sizes match (If-Range comparison)
+    broken("t44_16s.flac?etagflip=1", "ETag")
+    # -- Content-Length that disagrees with the declared range: refuse, never trust either alone
+    broken("t44_16s.flac?badlen=1", "Content-Length")
+    # -- a 200 body with neither Content-Length nor chunked (close-delimited): a legitimate form,
+    #    must play to the end and stop at the connection close
+    mark = sink.mark()
+    netease_push("t44_16s.flac?nocl=1", "No length")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"close-delimited body played to the end ({st['error']})")
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
+    # -- an 80-byte strong ETag fits the session validator: stored whole, sent as If-Range on the
+    #    resume, and the resumed download (same ETag, correct range) completes bit-perfect
+    n_ir = len(MediaHandler.if_ranges)
+    mark = sink.mark()
+    MediaHandler.drop_once["t44_16s.flac?etagmid=1"] = 200_000  # force one resume mid-download
+    netease_push("t44_16s.flac?etagmid=1", "Mid-size ETag")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"mid-size ETag resume completed ({st['error']})")
+    check(any(MediaHandler.if_ranges[n_ir:]) and all("m" * 78 in r for r in MediaHandler.if_ranges[n_ir:] if r),
+          "the resume carried the full 80-byte If-Range validator")
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
+    # -- a 120-byte strong ETag cannot be stored: no If-Range may be sent (never a truncated one)
+    n_ir = len(MediaHandler.if_ranges)
+    mark = sink.mark()
+    netease_push("t44_16s.flac?etaglong=1", "Over-long ETag")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"over-long ETag track played bit-perfect ({st['error']})")
+    check(not any(MediaHandler.if_ranges[n_ir:]), "no truncated If-Range was sent for an over-long ETag")
+    verify_audio(sink, mark, "t44_16s.flac", 16, 44100)
+    # -- a chunked body that is cut off before its terminating chunk: not a clean EOF, the retry
+    #    budget must run out in bounded time (each resume is truncated again), never a splice or a hang
+    EventHandler.events.clear()
+    code, sid, _ = subscribe("AVTransport", "/chunk-trunc")
+    netease_push("t44_16.flac?chunktrunc=1", "Truncated chunked")
+    state, st = poll(45, until=lambda s, w: w["error"] != "")
+    check(st["error"] != "", f"unterminated chunked body failed in bounded time ({st['error']})")
+    state, st = poll(30, until=lambda s, w: s == "STOPPED")  # the decoder may drain the buffer first
+    check(state == "STOPPED", "state STOPPED after the unterminated chunked body")
+    urllib.request.urlopen(urllib.request.Request(f"{DLNA}/AVTransport/event", method="UNSUBSCRIBE",
+                                                  headers={"SID": sid}), timeout=10)
 
 
 def sc_transition(sink):
@@ -1187,7 +1485,88 @@ def sc_local(sink):
         check(e.code == 400, f"unknown command (next) returned {e.code}")
 
 
+def sc_race(sink):
+    """Rapid control races: Play immediately followed by Stop/SetURI while the decoder has not yet
+    run — the stale notification must never start a ghost playback of a dead track"""
+    # -- Play then instant Stop, repeatedly: no audio may reach the output
+    for i, f in enumerate(("t44_16s.flac", "t48_24s.flac")):
+        mark = sink.mark()
+        soap("AVTransport", "SetAVTransportURI", InstanceID=0, CurrentURI=f"http://{GUEST_HOST}:{MEDIA_PORT}/{f}",
+             CurrentURIMetaData=didl(f"race {i}"))
+        soap("AVTransport", "Play", InstanceID=0, Speed=1)
+        soap("AVTransport", "Stop", InstanceID=0)
+        state, st = poll(5, until=lambda s, w: s == "STOPPED")
+        check(state == "STOPPED" and not st["error"], f"Play->Stop {i}: settled STOPPED ({st['error']})")
+        time.sleep(1)
+        raw = sink.since(mark)
+        if len(raw) >= 3072:  # the output legitimately drains silence padding after a Stop
+            samples, _, _ = decode_spdif(raw)
+            check(int(np.abs(samples).max()) == 0, f"Play->Stop {i}: only silence, no ghost audio ({len(raw)} bytes)")
+    # -- Play then instant SetURI (replace before the decoder ran), then Play the new track
+    mark = sink.mark()
+    soap("AVTransport", "SetAVTransportURI", InstanceID=0, CurrentURI=f"http://{GUEST_HOST}:{MEDIA_PORT}/t44_16s.flac",
+         CurrentURIMetaData=didl("race a"))
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+    soap("AVTransport", "SetAVTransportURI", InstanceID=0, CurrentURI=f"http://{GUEST_HOST}:{MEDIA_PORT}/t48_24s.flac",
+         CurrentURIMetaData=didl("race b"))
+    soap("AVTransport", "Play", InstanceID=0, Speed=1)
+    state, st = poll(20, until=lambda s, w: w["startMs"] >= 0)
+    check(state == "PLAYING" and not st["error"], f"Play->SetURI->Play: the new track plays ({state}, {st['error']})")
+    state, st = poll(40, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED", "Play->SetURI->Play: finished")
+    verify_audio(sink, mark, "t48_24s.flac", 24, 48000)  # ONLY the new track's audio, nothing of the old
+    # -- a burst of alternating Stop/Play must leave a consistent, controllable player behind
+    mark = sink.mark()  # fresh: only the burst's own audio may follow
+    for i in range(3):
+        soap("AVTransport", "Play", InstanceID=0, Speed=1)
+        soap("AVTransport", "Stop", InstanceID=0)
+    netease_push("t44_tiny.flac", "After the race")
+    state, st = poll(15, until=lambda s, w: s == "STOPPED")
+    check(state == "STOPPED" and not st["error"], f"player still usable after the Stop/Play burst ({st['error']})")
+    verify_audio(sink, mark, "t44_tiny.flac", 16, 44100)
+    # -- Seek validation: out-of-range / non-numeric / trailing-garbage targets all answer 711,
+    #    unsupported units 710, and a valid seek on a playing track still works
+    netease_push("t44_16s.flac", "Seek validation")
+    state, st = poll(20, until=lambda s, w: w["startMs"] >= 0)
+    check(state == "PLAYING", f"playing for the seek checks ({state})")
+    for unit, target, code in (("REL_TIME", "00:99:99", 711), ("REL_TIME", "00:00:nan", 711),
+                               ("REL_TIME", "00:00:02x", 711), ("REL_TIME", "", 711),
+                               ("TIMED_CLOCK", "00:00:01", 710)):
+        code_, body = soap_raw("AVTransport", "Seek", InstanceID=0, Unit=unit, Target=target)
+        check(f">{code}</" in body, f"Seek unit={unit} target={target!r}: fault {code}")
+    soap("AVTransport", "Seek", InstanceID=0, Unit="REL_TIME", Target="00:00:02.5")  # fraction is legal
+    state, st = poll(10, until=lambda s, w: s == "PLAYING" and 1.8 <= w["position"] < 4.2)
+    check(state == "PLAYING" and 1.8 <= st["position"] < 4.2, f"valid fractional seek lands near 2.5 s ({st['position']:.1f})")
+    soap("AVTransport", "Stop", InstanceID=0)
+
+
+def sc_tail_race(sink):
+    """Replace a track after decoding finishes but while its PCM tail is still playing."""
+    for i in range(3):
+        netease_push("t44_tiny.flac", f"Tail {i}")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            st = status()
+            if st["state"] == "PLAYING" and 0.35 <= st["position"] < 0.9:
+                break
+            time.sleep(0.02)
+        else:
+            raise Fail("did not reach the decoded track's PCM tail")
+        mark = sink.mark()
+        soap("AVTransport", "SetAVTransportURI", InstanceID=0,
+             CurrentURI=f"http://{GUEST_HOST}:{MEDIA_PORT}/t44_16s.flac",
+             CurrentURIMetaData=didl(f"Replacement {i}"))
+        soap("AVTransport", "Play", InstanceID=0, Speed=1)
+        state, st = poll(10, until=lambda s, w: w["startMs"] >= 0)
+        check(state == "PLAYING" and st["title"] == f"Replacement {i}",
+              f"replacement {i} starts without the previous cycle stopping it")
+        state, st = poll(15, until=lambda s, w: s == "STOPPED")
+        check(state == "STOPPED" and not st["error"], f"replacement {i} completes")
+        verify_audio(sink, mark, "t44_16s.flac", 16, 44100, lead_s=0.05)
+
+
 SCENARIOS = {"basic": sc_basic, "hires": sc_hires, "seek": sc_seek, "switch": sc_switch, "mp3": sc_mp3, "errors": sc_errors,
+             "rebuffer": sc_rebuffer, "http_proto": sc_http_proto, "race": sc_race, "tail_race": sc_tail_race,
              "events": sc_events, "sockets": sc_sockets, "mislabel": sc_mislabel, "startup": sc_startup, "transition": sc_transition, "local": sc_local,
              "analog": sc_analog, "preempt": sc_preempt, "wav": sc_wav, "reboot": sc_reboot, "offline": sc_offline, "ota": sc_ota, "m4a": sc_m4a, "recovery": sc_recovery}
 FAST_SCENARIOS = ("basic", "events", "offline", "transition")
@@ -1195,7 +1574,8 @@ FAST_SCENARIOS = ("basic", "events", "offline", "transition")
 # Measured sequential wall time per scenario in seconds (including cleanup), used to balance the shards statically
 WEIGHTS = {"basic": 25, "hires": 13, "seek": 16, "switch": 9, "mp3": 14, "errors": 10, "events": 4, "sockets": 5,
            "mislabel": 3, "startup": 8, "transition": 12, "local": 7, "analog": 24, "preempt": 14, "wav": 14,
-           "reboot": 14, "offline": 4, "ota": 12, "m4a": 19, "recovery": 15}
+           "reboot": 14, "offline": 4, "ota": 12, "m4a": 19, "recovery": 15, "rebuffer": 180,
+           "http_proto": 100, "race": 20, "tail_race": 24}
 
 
 def shard_names(shard, n):

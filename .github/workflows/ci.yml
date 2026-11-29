@@ -103,6 +103,19 @@ jobs:
       - name: Test the EQ page draws the filters the firmware designs
         run: python3 tests/bq_page/run.py
 
+  livelab-audio:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Test LiveLab PCM discard and virtual DMA deadlines
+        run: |
+          python3 -m venv /tmp/livelab-audio-tests
+          /tmp/livelab-audio-tests/bin/pip install 'numpy>=1.24,<3'
+          /tmp/livelab-audio-tests/bin/python sim/test_pcm_ring.py
+          /tmp/livelab-audio-tests/bin/python sim/test_dma_silence.py
+
   lint-check:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -169,7 +182,7 @@ jobs:
   ci-gate:
     if: always()
     needs:
-      [changes, format-check, lint-check, output-backends, build]
+      [changes, format-check, livelab-audio, lint-check, output-backends, build]
     runs-on: ubuntu-latest
     steps:
       - name: Check upstream results
