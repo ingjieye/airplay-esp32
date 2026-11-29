@@ -1,0 +1,94 @@
+{
+  "date": "2026-11-30",
+  "note": "One live-device comparison, not a statistical performance guarantee. Current track stayed 彩色派对 / FLAC 44.1 kHz 16 bit. No audio URL stored.",
+  "firmware_sha256": {
+    "baseline": "5fa8ffa8231b5bb1a47827f8e243e6ff27fbfb0883c3f3fc7de530408b18ce15",
+    "optimized": "23afbbf051de2d2f550e742ae518f9a77657dc46e2ca59b939cfbe92e541a12c"
+  },
+  "startup_reduction_ms": 881,
+  "records": [
+    {
+      "firmware": "baseline",
+      "operation": "restart",
+      "target_s": null,
+      "passed": true,
+      "track": "彩色派对",
+      "sample_rate": 44100,
+      "bits": 16,
+      "startup_ms": 2519,
+      "isr_gap_max_us": 4455,
+      "render_max_us": 810,
+      "pcm_underruns": 0,
+      "dma_underruns": 0,
+      "software_stalls": 0,
+      "software_missed_ms": 0,
+      "samples": 18,
+      "observation_s": 19.394
+    },
+    {
+      "firmware": "optimized",
+      "operation": "restart",
+      "target_s": null,
+      "passed": true,
+      "track": "彩色派对",
+      "sample_rate": 44100,
+      "bits": 16,
+      "startup_ms": 1638,
+      "isr_gap_max_us": 4466,
+      "render_max_us": 863,
+      "pcm_underruns": 0,
+      "dma_underruns": 0,
+      "software_stalls": 0,
+      "software_missed_ms": 0,
+      "samples": 26,
+      "observation_s": 29.495
+    },
+    {
+      "firmware": "optimized",
+      "operation": "seek",
+      "target_s": 90.0,
+      "passed": true,
+      "track": "彩色派对",
+      "sample_rate": 44100,
+      "bits": 16,
+      "startup_ms": 1638,
+      "isr_gap_max_us": 4454,
+      "render_max_us": 838,
+      "pcm_underruns": 0,
+      "dma_underruns": 0,
+      "software_stalls": 0,
+      "software_missed_ms": 0,
+      "samples": 25,
+      "observation_s": 29.994
+    },
+    {
+      "firmware": "optimized",
+      "operation": "seek",
+      "target_s": 30.0,
+      "passed": true,
+      "track": "彩色派对",
+      "sample_rate": 44100,
+      "bits": 16,
+      "startup_ms": 1638,
+      "isr_gap_max_us": 4485,
+      "render_max_us": 781,
+      "pcm_underruns": 0,
+      "dma_underruns": 0,
+      "software_stalls": 0,
+      "software_missed_ms": 0,
+      "samples": 26,
+      "observation_s": 30.002
+    }
+  ],
+  "verification": {
+    "qemu_scenarios_passed": 24,
+    "qemu_elapsed_s": 181,
+    "host_checks": "PCM ring concurrency, inaccessible-memory discard, gate policy; S/PDIF round trips; virtual DMA writer stall and IRQ blackout negative control",
+    "ci": "Workflow updated and YAML/dependencies checked locally; not executed on GitHub in this session"
+  },
+  "user_followup": {
+    "reported_startup_ms": 1447,
+    "source": "User observed startup measurement after optimization",
+    "note": "User-reported observation, kept separate from scripted samples; track/format and counters were not independently sampled for this observation."
+  }
+}

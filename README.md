@@ -95,8 +95,12 @@ idf.py -B build_sim -D SDKCONFIG=build_sim/sdkconfig \
 sim/make_media.sh
 python3 sim/test_sim.py            # or: python3 sim/test_sim.py m4a reboot
 python3 sim/test_sim.py --fast     # basic playback, notifications, offline controller, same-rate transitions
-sim/run_parallel.sh                # all scenarios in 4 parallel QEMU shards (pass a different N for fewer/more)
+sim/run_parallel.sh                # host PCM/DMA checks, then all scenarios in 4 QEMU shards
 ```
+
+LiveLab's [audio regression guide](docs/features/livelab-audio-regression.md) explains
+the virtual DMA fault model, the interrupt-masking regression, and the real-device
+seek deadline check. QEMU audio correctness does not validate hardware timing.
 
 Run the simulator with the system Python, not inside the `export.sh` shell. It needs
 `numpy` and `ffmpeg`. Use `--fast` for iteration and the default full suite before
